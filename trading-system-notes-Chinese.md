@@ -40804,6 +40804,27 @@ int64_t take_oldest(Lane8& n, int64_t want) {
 }
 ```
 
+节点里已经没有挂着的槽时，前后邻接一次接上，节点进空闲表。订单不搬家。复用时可以换成更窄或更宽的槽数。
+
+```cpp
+bool lane_empty(const Lane8& n) {
+  for (int i = 0; i < Lane8::Cap; ++i)
+    if (n.pri[i] != 0) return false;
+  return true;
+}
+
+int drop_empty(Lane8* nodes, int* prev_of, int cur, int& free_h) {
+  if (!lane_empty(nodes[cur])) return cur;
+  const int nx = nodes[cur].next;
+  const int pv = prev_of[cur];
+  if (pv >= 0) nodes[pv].next = nx;
+  if (nx >= 0) prev_of[nx] = pv;
+  nodes[cur].next = free_h;
+  free_h = cur;
+  return nx >= 0 ? nx : pv;
+}
+```
+
 **新价位挂在已经拿到的前后邻之间**
 
 新来的限价落在一个还没有挂单的价格上，前后两个价位当时已经在手里。盘口附近从最优价顺着相邻链接走一两步。其余位置用本来就要做的前驱、后继查询。这两个价位按价格紧挨着时，前一个的右指针和后一个的左指针里有一个空位，新价位挂在那个空位上。手里没有紧挨的前后邻时，从根往下找。
@@ -40826,6 +40847,117 @@ int hang_between(PxNode* node, int pred, int succ, int fresh) {
     node[fresh].parent = parent;
     return parent;
 }
+```
+
+价位节点同时挂树指针和一条从优到劣的邻接链。按价查找、增删走树。从最优往下扫走邻接链，不必每次从根下降。
+
+```cpp
+struct PxCell {
+  int64_t tick{0};
+  int left{-1};
+  int right{-1};
+  int parent{-1};
+  int better{-1};
+  int worse{-1};
+};
+
+void splice_rank(PxCell* cell, int pred, int succ, int fresh) {
+  cell[fresh].better = pred;
+  cell[fresh].worse = succ;
+  if (pred >= 0) cell[pred].worse = fresh;
+  if (succ >= 0) cell[succ].better = fresh;
+}
+
+int walk_worse(const PxCell* cell, int top, int steps) {
+  int cur = top;
+  for (int i = 0; i < steps && cur >= 0; ++i) cur = cell[cur].worse;
+  return cur;
+}
+```
+
+同一订单只存一份。对象上嵌平仓优先链、纯时间链、按订单号哈希链三组前后下标。挂入、摘除各自改对应的前后下标，不复制订单，也不另开节点。
+
+```cpp
+struct BookOrd {
+  int64_t px{0};
+  int64_t qty{0};
+  uint64_t id{0};
+  uint8_t close_first{0};
+  uint32_t rank_prev{UINT32_MAX};
+  uint32_t rank_next{UINT32_MAX};
+  uint32_t time_prev{UINT32_MAX};
+  uint32_t time_next{UINT32_MAX};
+  uint32_t id_prev{UINT32_MAX};
+  uint32_t id_next{UINT32_MAX};
+};
+
+void link_back(BookOrd* pool, uint32_t& head, uint32_t& tail, uint32_t o,
+               uint32_t BookOrd::*p_prev, uint32_t BookOrd::*p_next) {
+  pool[o].*p_prev = tail;
+  pool[o].*p_next = UINT32_MAX;
+  if (tail != UINT32_MAX) pool[tail].*p_next = o;
+  else head = o;
+  tail = o;
+}
+
+void unlink_one(BookOrd* pool, uint32_t& head, uint32_t& tail, uint32_t o,
+                uint32_t BookOrd::*p_prev, uint32_t BookOrd::*p_next) {
+  const uint32_t pv = pool[o].*p_prev;
+  const uint32_t nx = pool[o].*p_next;
+  if (pv != UINT32_MAX) pool[pv].*p_next = nx;
+  else head = nx;
+  if (nx != UINT32_MAX) pool[nx].*p_prev = pv;
+  else tail = pv;
+  pool[o].*p_prev = UINT32_MAX;
+  pool[o].*p_next = UINT32_MAX;
+}
+```
+
+订单对象按块取。块内连续槽，块与块串成链。归还时按对象头上的块号把在用个数减一；减到 0 时，块从链上摘掉并可交回空闲。热路径上不调用通用分配器。
+
+```cpp
+struct OrdChunk {
+  static constexpr int Cap = 256;
+  BookOrd slot[Cap]{};
+  int used{0};
+  int next_free{0};
+  int next{-1};
+};
+
+struct OrdArena {
+  OrdChunk* chunk{};
+  int n_chunk{0};
+  int cur{-1};
+  int free_h{-1};
+
+  int alloc_one() {
+    if (cur < 0 || chunk[cur].next_free >= OrdChunk::Cap) {
+      int c = free_h;
+      if (c >= 0) {
+        free_h = chunk[c].next;
+      } else {
+        c = n_chunk++;
+      }
+      chunk[c].used = 0;
+      chunk[c].next_free = 0;
+      chunk[c].next = -1;
+      cur = c;
+    }
+    OrdChunk& g = chunk[cur];
+    const int slot = g.next_free++;
+    ++g.used;
+    return cur * OrdChunk::Cap + slot;
+  }
+
+  void free_one(int handle) {
+    const int c = handle / OrdChunk::Cap;
+    --chunk[c].used;
+    if (chunk[c].used > 0) return;
+    chunk[c].next = free_h;
+    free_h = c;
+    if (cur == c) cur = -1;
+  }
+};
 ```
 
 ### 44. 连续竞价与集合竞价分路径撮合
@@ -40934,6 +41066,33 @@ int64_t split_pro_rata(RestShare* row, int n, int64_t take, int64_t floor_bps) {
     --left;
   }
   return take - left;
+}
+```
+
+撮合多花了多少，用另一条路径量。这条路径对每条消息只回同类型确认，不改簿、不建索引、不做成交。解析、核间交接和编解码与正式路径相同。两条路径的延迟差就是撮合加上去的。
+
+```cpp
+struct WireIn {
+  uint32_t kind{0};
+  uint64_t id{0};
+  int64_t px{0};
+  int64_t qty{0};
+};
+
+struct WireOut {
+  uint32_t kind{0};
+  uint64_t id{0};
+  int64_t fill{0};
+};
+
+WireOut echo_only(const WireIn& m) {
+  return WireOut{m.kind, m.id, 0};
+}
+
+WireOut match_one(const WireIn& m, int64_t (*eat)(int64_t, int64_t)) {
+  WireOut o{m.kind, m.id, 0};
+  o.fill = eat(m.px, m.qty);
+  return o;
 }
 ```
 

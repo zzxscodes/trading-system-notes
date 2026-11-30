@@ -40814,6 +40814,27 @@ int64_t take_oldest(Lane8& n, int64_t want) {
 }
 ```
 
+When a node no longer holds any resting slots, join its neighbors once and put the node on a free list. Orders do not move. A reused node may take a narrower or wider slot count.
+
+```cpp
+bool lane_empty(const Lane8& n) {
+  for (int i = 0; i < Lane8::Cap; ++i)
+    if (n.pri[i] != 0) return false;
+  return true;
+}
+
+int drop_empty(Lane8* nodes, int* prev_of, int cur, int& free_h) {
+  if (!lane_empty(nodes[cur])) return cur;
+  const int nx = nodes[cur].next;
+  const int pv = prev_of[cur];
+  if (pv >= 0) nodes[pv].next = nx;
+  if (nx >= 0) prev_of[nx] = pv;
+  nodes[cur].next = free_h;
+  free_h = cur;
+  return nx >= 0 ? nx : pv;
+}
+```
+
 **A new price hangs between the neighbors already in hand**
 
 A limit that lands on a price with no resting size already has the previous price and the next price in hand. Near the touch, follow the best price along the neighbor links for a step or two. Elsewhere, use the predecessor and successor query that the book was going to do anyway. When those two prices sit next to each other, one of the predecessor's right child and the successor's left child is empty, and the new price hangs there. When the two neighbors in hand are not adjacent, walk down from the root.
@@ -40836,6 +40857,117 @@ int hang_between(PxNode* node, int pred, int succ, int fresh) {
     node[fresh].parent = parent;
     return parent;
 }
+```
+
+A price node carries tree links and a better-to-worse adjacency chain. Lookups and insert/delete walk the tree. Walking down from the touch follows the adjacency chain and does not descend from the root each time.
+
+```cpp
+struct PxCell {
+  int64_t tick{0};
+  int left{-1};
+  int right{-1};
+  int parent{-1};
+  int better{-1};
+  int worse{-1};
+};
+
+void splice_rank(PxCell* cell, int pred, int succ, int fresh) {
+  cell[fresh].better = pred;
+  cell[fresh].worse = succ;
+  if (pred >= 0) cell[pred].worse = fresh;
+  if (succ >= 0) cell[succ].better = fresh;
+}
+
+int walk_worse(const PxCell* cell, int top, int steps) {
+  int cur = top;
+  for (int i = 0; i < steps && cur >= 0; ++i) cur = cell[cur].worse;
+  return cur;
+}
+```
+
+One order object is stored once. It embeds three pairs of prev/next indexes: a close-first rank chain, a pure time chain, and an id-hash chain. Link and unlink update the matching pair. The order is not copied, and no extra node is allocated.
+
+```cpp
+struct BookOrd {
+  int64_t px{0};
+  int64_t qty{0};
+  uint64_t id{0};
+  uint8_t close_first{0};
+  uint32_t rank_prev{UINT32_MAX};
+  uint32_t rank_next{UINT32_MAX};
+  uint32_t time_prev{UINT32_MAX};
+  uint32_t time_next{UINT32_MAX};
+  uint32_t id_prev{UINT32_MAX};
+  uint32_t id_next{UINT32_MAX};
+};
+
+void link_back(BookOrd* pool, uint32_t& head, uint32_t& tail, uint32_t o,
+               uint32_t BookOrd::*p_prev, uint32_t BookOrd::*p_next) {
+  pool[o].*p_prev = tail;
+  pool[o].*p_next = UINT32_MAX;
+  if (tail != UINT32_MAX) pool[tail].*p_next = o;
+  else head = o;
+  tail = o;
+}
+
+void unlink_one(BookOrd* pool, uint32_t& head, uint32_t& tail, uint32_t o,
+                uint32_t BookOrd::*p_prev, uint32_t BookOrd::*p_next) {
+  const uint32_t pv = pool[o].*p_prev;
+  const uint32_t nx = pool[o].*p_next;
+  if (pv != UINT32_MAX) pool[pv].*p_next = nx;
+  else head = nx;
+  if (nx != UINT32_MAX) pool[nx].*p_prev = pv;
+  else tail = pv;
+  pool[o].*p_prev = UINT32_MAX;
+  pool[o].*p_next = UINT32_MAX;
+}
+```
+
+Orders come from chunks. Slots inside a chunk are contiguous. Chunks form a chain. On free, the in-use count for that chunk drops by one; at zero the chunk leaves the chain and can return to the free list. The hot path does not call the general allocator.
+
+```cpp
+struct OrdChunk {
+  static constexpr int Cap = 256;
+  BookOrd slot[Cap]{};
+  int used{0};
+  int next_free{0};
+  int next{-1};
+};
+
+struct OrdArena {
+  OrdChunk* chunk{};
+  int n_chunk{0};
+  int cur{-1};
+  int free_h{-1};
+
+  int alloc_one() {
+    if (cur < 0 || chunk[cur].next_free >= OrdChunk::Cap) {
+      int c = free_h;
+      if (c >= 0) {
+        free_h = chunk[c].next;
+      } else {
+        c = n_chunk++;
+      }
+      chunk[c].used = 0;
+      chunk[c].next_free = 0;
+      chunk[c].next = -1;
+      cur = c;
+    }
+    OrdChunk& g = chunk[cur];
+    const int slot = g.next_free++;
+    ++g.used;
+    return cur * OrdChunk::Cap + slot;
+  }
+
+  void free_one(int handle) {
+    const int c = handle / OrdChunk::Cap;
+    --chunk[c].used;
+    if (chunk[c].used > 0) return;
+    chunk[c].next = free_h;
+    free_h = c;
+    if (cur == c) cur = -1;
+  }
+};
 ```
 
 ### 44. Split match paths for continuous and call auction
@@ -40944,6 +41076,33 @@ int64_t split_pro_rata(RestShare* row, int n, int64_t take, int64_t floor_bps) {
     --left;
   }
   return take - left;
+}
+```
+
+To see how much matching itself costs, run a second path that only returns a same-kind ack per message. It does not change the book, build an index, or emit a fill. Parse, cross-core handoff, and encode/decode match the live path. Subtract the two delays. The remainder is matching.
+
+```cpp
+struct WireIn {
+  uint32_t kind{0};
+  uint64_t id{0};
+  int64_t px{0};
+  int64_t qty{0};
+};
+
+struct WireOut {
+  uint32_t kind{0};
+  uint64_t id{0};
+  int64_t fill{0};
+};
+
+WireOut echo_only(const WireIn& m) {
+  return WireOut{m.kind, m.id, 0};
+}
+
+WireOut match_one(const WireIn& m, int64_t (*eat)(int64_t, int64_t)) {
+  WireOut o{m.kind, m.id, 0};
+  o.fill = eat(m.px, m.qty);
+  return o;
 }
 ```
 
