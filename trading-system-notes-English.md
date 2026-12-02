@@ -41038,6 +41038,94 @@ void on_new(Sess s, MatchCtx& cx, HotOrd* pool, int64_t px, int64_t qty, bool bu
 }
 ```
 
+A call auction does not change an order's real remaining size while orders are still being accepted. Each order keeps a second, virtual remainder. Each side has one border order, and the virtual match stops on those two orders. A cancel adds back the virtual size already taken from that order. When that virtual size is fully restored, the border moves to the order ahead of it in the queue. A new order deducts from the virtual remainder on the opposite border, and the deducted size is added to the virtual matched total. The indicative price, the virtual matched size, and the unmatched size use these numbers.
+
+When the call ends, equal border prices on the two sides are the clearing price. If the buy side can fill completely at that price and the sell side still has size left, the clearing price is the sell border. If the sell side can fill completely and the buy side still has size left, it is the buy border. If both sides can fill completely and there is no next level, it is the midpoint of the two border prices.
+
+```cpp
+struct VirtOrd {
+  int64_t real_left{0};
+  int64_t virt_left{0};
+};
+
+int64_t pull_back(VirtOrd& o, int64_t gap) {
+  const int64_t used = o.real_left - o.virt_left;
+  const int64_t q = used < gap ? used : gap;
+  o.virt_left += q;
+  return q;
+}
+
+int64_t push_out(VirtOrd& o, int64_t gap, int64_t& matched) {
+  const int64_t q = o.virt_left < gap ? o.virt_left : gap;
+  o.virt_left -= q;
+  matched += q;
+  return q;
+}
+
+int64_t open_px(int64_t bid_px, int64_t ask_px, bool bid_done, bool ask_done) {
+  if (bid_px == ask_px) return bid_px;
+  if (bid_done && ask_done) return (bid_px + ask_px) / 2;
+  if (bid_done) return ask_px;
+  if (ask_done) return bid_px;
+  return bid_px < ask_px ? bid_px : ask_px;
+}
+```
+
+A continuous trade prints at the resting order's price. A market order and a market-to-limit order lose one remaining level each time they finish a level, and they stop at zero. A limit keeps taking while the prices still cross. An order priced at the opposite best trades only that one level.
+
+Unfilled size follows the order type. A limit rests at its original limit. A market-to-limit rests at the price of the trade just made. An immediate-or-cancel drops whatever is left. An order that must fill in full is cancelled as a whole when one pass cannot finish it, and that pass leaves no trade on the book.
+
+For equities, a buy at or above the protection price is rejected, and a sell at or below the protection price is rejected. The check runs before taking the opposite side, converting the remainder to a limit, or resting at this side's best. Option matching does not apply this protection price. An order outside the daily price limit is rejected by that limit.
+
+When the next possible trade price leaves the static band or the dynamic band, trades already made stay. Continuous trading switches to a short call auction. An immediate-or-cancel that causes the switch does not enter the book. Any other order that causes the switch is written into the call book. The protection price rejects the new order that is out of range. When the price leaves the allowed band, orders already on the book stay there, and the session changes to a call auction.
+
+```cpp
+enum class Leave : uint8_t { RestLimit, RestLast, Drop, AllOrNone };
+enum class Phase : uint8_t { Call, Cont, Halt };
+
+struct TakeRun {
+  int64_t left{0};
+  int64_t last_px{0};
+  int levels_left{0};
+  Leave how{Leave::RestLimit};
+};
+
+bool step_level(TakeRun& t, int64_t maker_px, int64_t maker_qty) {
+  if (t.left <= 0 || t.levels_left == 0) return false;
+  const int64_t q = t.left < maker_qty ? t.left : maker_qty;
+  t.left -= q;
+  t.last_px = maker_px;
+  if (q == maker_qty && t.levels_left > 0) --t.levels_left;
+  return t.left > 0;
+}
+
+int64_t rest_px(const TakeRun& t, int64_t limit) {
+  if (t.how == Leave::Drop || t.how == Leave::AllOrNone) return 0;
+  if (t.how == Leave::RestLast && t.last_px > 0) return t.last_px;
+  return limit;
+}
+
+bool past_guard(bool buy, int64_t px, int64_t guard) {
+  return buy ? px >= guard : px <= guard;
+}
+
+bool out_of_band(int64_t px, int64_t day_open, int64_t last_px,
+                 int64_t static_bps, int64_t dyn_bps) {
+  const int64_t wide = day_open * static_bps / 10000;
+  if (px > day_open + wide || px < day_open - wide) return true;
+  if (last_px <= 0) return false;
+  const int64_t tight = last_px * dyn_bps / 10000;
+  return px > last_px + tight || px < last_px - tight;
+}
+
+Phase on_band(Phase cur, bool broken) {
+  if (cur == Phase::Cont && broken) return Phase::Call;
+  return cur;
+}
+
+bool keep_trigger(bool ioc) { return !ioc; }
+```
+
 On continuous trading, some contracts allocate at one price by resting size share instead of draining orders strictly by arrival time. The aggressor size is cut by each resting order's share of the level total, truncated toward zero. Leftover lots are given out one at a time in arrival order until gone. A resting order marked for a maker floor first receives the larger of that floor share and its pro-rata share, capped by its leaves; the remainder is split among the others. Pick the pro-rata path or the price-time path up front. Do not mix both with branches inside one hot loop.
 
 ```cpp

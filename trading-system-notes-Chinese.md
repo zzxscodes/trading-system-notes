@@ -41028,6 +41028,94 @@ void on_new(Sess s, MatchCtx& cx, HotOrd* pool, int64_t px, int64_t qty, bool bu
 }
 ```
 
+集合竞价申报阶段不改真实剩余量。每笔另记一份虚拟剩余。买、卖各有一笔边界订单，虚拟成交停在这两笔上。撤单时，把该笔已经扣掉的虚拟数量加回去。这笔的虚拟占用退完以后，边界改指队列里更靠前的一笔。新单按对手方边界上还剩的虚拟数量来扣，扣掉的数量加进虚拟成交总量。行情上的参考价、虚拟成交量和未匹配量用这几个数。
+
+集合竞价结束时，两侧边界价相同就取这个价。买方在该价能全部成交、卖方还有剩余时，成交价取卖方边界价。卖方能全部成交、买方还有剩余时，取买方边界价。两侧都能全部成交、又没有下一档时，取两个边界价的中点。
+
+```cpp
+struct VirtOrd {
+  int64_t real_left{0};
+  int64_t virt_left{0};
+};
+
+int64_t pull_back(VirtOrd& o, int64_t gap) {
+  const int64_t used = o.real_left - o.virt_left;
+  const int64_t q = used < gap ? used : gap;
+  o.virt_left += q;
+  return q;
+}
+
+int64_t push_out(VirtOrd& o, int64_t gap, int64_t& matched) {
+  const int64_t q = o.virt_left < gap ? o.virt_left : gap;
+  o.virt_left -= q;
+  matched += q;
+  return q;
+}
+
+int64_t open_px(int64_t bid_px, int64_t ask_px, bool bid_done, bool ask_done) {
+  if (bid_px == ask_px) return bid_px;
+  if (bid_done && ask_done) return (bid_px + ask_px) / 2;
+  if (bid_done) return ask_px;
+  if (ask_done) return bid_px;
+  return bid_px < ask_px ? bid_px : ask_px;
+}
+```
+
+连续竞价的成交价取挂单价格。市价和市价转限价每吃完一档，剩余可吃档数减一，减到 0 就停。限价在价格仍然交叉时继续吃。对手方最优只吃对手方最优那一档。
+
+没吃完的数量看订单类型。限价按原来的限价挂回。市价转限价按刚刚这笔成交价挂回。立即成交否则撤销的单，剩下的数量撤销。必须整笔成交的单，一次吃不完就整笔撤销，簿上不留下这次成交。
+
+现货买单的价格达到保护价就拒绝，卖单的价格不高于保护价就拒绝。吃对手盘、把剩余转成限价、按本方最优价挂入之前都先做这道检查。期权撮合不做保护价检查。申报超出涨跌停时，按涨跌停拒绝。
+
+下一笔可能的成交价离开静态价格区间或动态价格区间时，已经产生的成交保留。连续竞价改为短时集合竞价。引起切换的单若是立即成交否则撤销，就不进簿；其他类型写入集合竞价簿。保护价拒绝越界的新单。价格离开允许区间时，簿上原有挂单留在簿上，交易阶段改为集合竞价。
+
+```cpp
+enum class Leave : uint8_t { RestLimit, RestLast, Drop, AllOrNone };
+enum class Phase : uint8_t { Call, Cont, Halt };
+
+struct TakeRun {
+  int64_t left{0};
+  int64_t last_px{0};
+  int levels_left{0};
+  Leave how{Leave::RestLimit};
+};
+
+bool step_level(TakeRun& t, int64_t maker_px, int64_t maker_qty) {
+  if (t.left <= 0 || t.levels_left == 0) return false;
+  const int64_t q = t.left < maker_qty ? t.left : maker_qty;
+  t.left -= q;
+  t.last_px = maker_px;
+  if (q == maker_qty && t.levels_left > 0) --t.levels_left;
+  return t.left > 0;
+}
+
+int64_t rest_px(const TakeRun& t, int64_t limit) {
+  if (t.how == Leave::Drop || t.how == Leave::AllOrNone) return 0;
+  if (t.how == Leave::RestLast && t.last_px > 0) return t.last_px;
+  return limit;
+}
+
+bool past_guard(bool buy, int64_t px, int64_t guard) {
+  return buy ? px >= guard : px <= guard;
+}
+
+bool out_of_band(int64_t px, int64_t day_open, int64_t last_px,
+                 int64_t static_bps, int64_t dyn_bps) {
+  const int64_t wide = day_open * static_bps / 10000;
+  if (px > day_open + wide || px < day_open - wide) return true;
+  if (last_px <= 0) return false;
+  const int64_t tight = last_px * dyn_bps / 10000;
+  return px > last_px + tight || px < last_px - tight;
+}
+
+Phase on_band(Phase cur, bool broken) {
+  if (cur == Phase::Cont && broken) return Phase::Call;
+  return cur;
+}
+
+bool keep_trigger(bool ioc) { return !ioc; }
+```
+
 连续交易里，部分合约在同一价位按剩余量比例分配，而不是严格按到达先后吃完再下一笔。主动量按各挂单剩余量占本档总量的份额切开，先向下取整。余数再按到达顺序补 1 手，补完为止。带做市保底标记的挂单，先拿到不少于保底份额与按比例份额里较大的那个，再把剩下的量分给其余挂单。比例路径和价格时间优先路径分开选，不要在同一热循环里用分支混跑。
 
 ```cpp
