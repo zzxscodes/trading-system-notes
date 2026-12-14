@@ -1903,6 +1903,34 @@ bool main_take(FillNote* note, std::uint32_t* hits) {
 }
 ```
 
+**互通信线程放在共享同一 LLC slice 的核上**
+
+末级缓存常按 slice 划分：标称 8 MiB 可能对应两个 4 MiB 的 slice。同 slice 内访问走片内共享；跨 slice 多一跳一致性路径。互相交换状态、争用同一环形缓冲的线程绑到同一 slice 上的核；彼此无共享数据、主要消耗内存带宽的线程分到不同 slice，避免争用同一条片内互连。slice 归属以厂商拓扑（如 `lstopo`）为准，逻辑 CPU 编号连续并不表示同属一片。
+
+```cpp
+struct CoreSeat {
+  int cpu{-1};
+  int llc_id{-1};
+};
+
+bool same_llc(const CoreSeat& a, const CoreSeat& b) {
+  return a.llc_id >= 0 && a.llc_id == b.llc_id;
+}
+
+void seat_pair(CoreSeat& prod, CoreSeat& cons, const CoreSeat* pool, int n) {
+  for (int i = 0; i < n; ++i) {
+    for (int j = i + 1; j < n; ++j) {
+      if (!same_llc(pool[i], pool[j])) continue;
+      prod = pool[i];
+      cons = pool[j];
+      return;
+    }
+  }
+  prod = pool[0];
+  cons = pool[n > 1 ? 1 : 0];
+}
+```
+
 **反用：干跑双副本 + 伪共享预热 + 无分支索引**
 
 针对多线程争用，用对齐隔离同一缓存行内的无关变量。单线程干跑场景可反其道行之：热路径统计量维护两份副本，`[0]` 实时、`[1]` 干跑占位，**故意不用** `alignas`，让二者落在同一缓存行；干跑时写 `[1]` 会把 `[0]` 一并载入缓存而不改其值。`bool dry_run` 转为 `0/1` 作数组索引，一行无分支更新；干跑执行除实际下单外的全部逻辑。适合L1、L2 cache的单线程预热，L3 cache多线程无影响。
@@ -6101,6 +6129,25 @@ int64_t sum_shown(const HotQuote* q, int n) {
     int64_t s = 0;
     for (int i = 0; i < n; ++i) s += q[i].qty;
     return s;
+}
+```
+
+**内存带宽受限时按触及的缓存行计数**
+
+字段个数不能代表访存流量。落在同一 64 字节缓存行上的多个整数只触发一次行填充；落在不同行上的两个热路径指针才是两次。调整布局或拆分冷热字段之前，先按每次迭代触及的缓存行数估算带宽需求，再决定是否合并字段或调整扫描顺序。
+
+```cpp
+constexpr int kLine = 64;
+
+int lines_span(const void* p, int nbytes) {
+    auto a = reinterpret_cast<uintptr_t>(p);
+    auto b = a + static_cast<uintptr_t>(nbytes) - 1u;
+    return static_cast<int>((b / kLine) - (a / kLine) + 1);
+}
+
+int quote_pass_lines(const HotQuote* q, int n) {
+    if (n <= 0) return 0;
+    return lines_span(q, n * static_cast<int>(sizeof(HotQuote)));
 }
 ```
 
@@ -38460,6 +38507,31 @@ bool pre_trade_gate(OrderView& o) {
 }
 ```
 
+资金、持仓、价格带宽、申报频率等检查按固定顺序排成数组。任一检查返回非零错误码即停止后续检查。拒单错误码与文案取自该检查；数组顺序即规则语义，调整顺序等于修改规则。新增检查以函数指针追加到数组尾部，既有检查实现无需改动。
+
+```cpp
+using GateFn = int32_t (*)(OrderView& o);
+
+struct GateRail {
+    GateFn fn[8]{};
+    int32_t tag[8]{};
+    int n{0};
+};
+
+int32_t run_rail(const GateRail& r, OrderView& o, int32_t* hit_tag) {
+    for (int i = 0; i < r.n; ++i) {
+        int32_t e = r.fn[i](o);
+        if (e != 0) {
+            *hit_tag = r.tag[i];
+            o.err = e;
+            return e;
+        }
+    }
+    *hit_tag = 0;
+    return 0;
+}
+```
+
 “每分钟流控”若只靠计数器重置，边界上会抖。更稳的做法是预分配时间戳向量，滑动丢掉一秒以前的记录，再用窗口内条数与限额比较，并记下峰值速率供监控。账户×市场与全局各挂一份实例。
 
 ```cpp
@@ -49757,6 +49829,90 @@ RuleAct eval_buy_cap(const RuleRow& r, SlideBin& b, int64_t now_ms, int64_t add)
     int64_t s = sum_1m(b, now_ms) + add;
     if (s > r.limit) return r.act;
     push_1m(b, now_ms, add);
+    return RuleAct::Pass;
+}
+```
+
+AND、OR、NOT 与比较运算在装载期编译为定宽指令序列，指令含操作码、字段槽下标或立即数、相对跳转。热路径仅以整数槽为上下文求值，不再按字符串检索字段。装载时若引用未登记的槽，整条规则拒绝装入。`Not` 只对已求出的布尔结果取反，不会把缺失字段解释为通过。附加的收紧程序接在基线表项之后，仅可增加拒绝，不可覆盖基线放行。
+
+```cpp
+enum class Op : uint8_t {
+    CmpGe = 1, CmpLe, Not, Jz, Jnz, Fail, Pass
+};
+
+struct Insn {
+    Op op{Op::Pass};
+    uint8_t a{0};
+    uint8_t b{255};  // 255 -> imm
+    int16_t rel{0};
+    int64_t imm{0};
+};
+
+struct Prog {
+    Insn code[32]{};
+    int n{0};
+    uint32_t ver{0};
+};
+
+bool slot_ok(const uint8_t* present, int nslot, uint8_t id) {
+    return id < nslot && present[id] != 0;
+}
+
+bool load_prog(Prog& p, const Insn* src, int n, const uint8_t* present, int nslot) {
+    if (n <= 0 || n > 32) return false;
+    for (int i = 0; i < n; ++i) {
+        if ((src[i].op == Op::CmpGe || src[i].op == Op::CmpLe) &&
+            !slot_ok(present, nslot, src[i].a))
+            return false;
+        if ((src[i].op == Op::CmpGe || src[i].op == Op::CmpLe) &&
+            src[i].b != 255 && !slot_ok(present, nslot, src[i].b))
+            return false;
+    }
+    for (int i = 0; i < n; ++i) p.code[i] = src[i];
+    p.n = n;
+    return true;
+}
+
+bool eval_prog(const Prog& p, const int64_t* slot) {
+    int64_t flag = 0;
+    for (int pc = 0; pc < p.n; ) {
+        const Insn& x = p.code[pc];
+        switch (x.op) {
+            case Op::CmpGe: {
+                int64_t rhs = (x.b == 255) ? x.imm : slot[x.b];
+                flag = slot[x.a] >= rhs ? 1 : 0;
+                ++pc;
+                break;
+            }
+            case Op::CmpLe: {
+                int64_t rhs = (x.b == 255) ? x.imm : slot[x.b];
+                flag = slot[x.a] <= rhs ? 1 : 0;
+                ++pc;
+                break;
+            }
+            case Op::Not:
+                flag = flag ? 0 : 1;
+                ++pc;
+                break;
+            case Op::Jz:
+                pc = flag ? pc + 1 : pc + x.rel;
+                break;
+            case Op::Jnz:
+                pc = flag ? pc + x.rel : pc + 1;
+                break;
+            case Op::Fail:
+                return false;
+            case Op::Pass:
+                return true;
+        }
+    }
+    return false;
+}
+
+RuleAct gate_then_tighten(const RuleRow& base, SlideBin& b, int64_t now_ms, int64_t add,
+                          const Prog& tight, const int64_t* slot) {
+    if (eval_buy_cap(base, b, now_ms, add) == RuleAct::Reject) return RuleAct::Reject;
+    if (!eval_prog(tight, slot)) return RuleAct::Reject;
     return RuleAct::Pass;
 }
 ```

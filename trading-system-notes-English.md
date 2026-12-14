@@ -1901,6 +1901,34 @@ bool main_take(FillNote* note, std::uint32_t* hits) {
 }
 ```
 
+**Pin communicating threads to cores that share one last-level cache slice**
+
+On many chips the last-level cache is sliced. An advertised 8 MiB may be two 4 MiB slices. Traffic inside one slice stays on that slice; crossing slices adds another hop on the coherence path. Threads that exchange beacons or contend on the same ring sit on cores of one slice. Bandwidth-heavy threads that do not talk to each other sit on different slices so they do not fight one slice's interconnect. Read slice membership from the vendor topology map; consecutive logical CPU numbers are not a reliable proxy for adjacency.
+
+```cpp
+struct CoreSeat {
+  int cpu{-1};
+  int llc_id{-1};
+};
+
+bool same_llc(const CoreSeat& a, const CoreSeat& b) {
+  return a.llc_id >= 0 && a.llc_id == b.llc_id;
+}
+
+void seat_pair(CoreSeat& prod, CoreSeat& cons, const CoreSeat* pool, int n) {
+  for (int i = 0; i < n; ++i) {
+    for (int j = i + 1; j < n; ++j) {
+      if (!same_llc(pool[i], pool[j])) continue;
+      prod = pool[i];
+      cons = pool[j];
+      return;
+    }
+  }
+  prod = pool[0];
+  cons = pool[n > 1 ? 1 : 0];
+}
+```
+
 **Inverse use: dry-run dual copy + false-sharing warm-up + branchless index**
 
 For multi-threaded contention, use alignment to isolate unrelated variables on the same cache line. Single-threaded dry-run can flip this: keep two copies per hot-path counter, `[0]` live and `[1]` dry-run placeholder, **deliberately no** `alignas` so both sit on one cache line; a dry-run write to `[1]` loads `[0]` into cache without changing it. Cast `bool dry_run` to `0/1` for branchless indexing; dry-run runs everything except the actual order submit. Suitable for single-threaded warm-up of L1/L2 cache; no impact on multi-threaded L3 cache.
@@ -6093,6 +6121,25 @@ int64_t sum_shown(const HotQuote* q, int n) {
     int64_t s = 0;
     for (int i = 0; i < n; ++i) s += q[i].qty;
     return s;
+}
+```
+
+**When the loop is memory-bound, count cache lines touched, not fields read**
+
+Field count is not memory traffic. Several integers on one 64-byte line cost one fill; two hot pointers that land on different lines cost two. Before reshaping records or splitting hot from cold, estimate bandwidth from lines touched per iteration, then decide whether to pack fields or change scan order.
+
+```cpp
+constexpr int kLine = 64;
+
+int lines_span(const void* p, int nbytes) {
+    auto a = reinterpret_cast<uintptr_t>(p);
+    auto b = a + static_cast<uintptr_t>(nbytes) - 1u;
+    return static_cast<int>((b / kLine) - (a / kLine) + 1);
+}
+
+int quote_pass_lines(const HotQuote* q, int n) {
+    if (n <= 0) return 0;
+    return lines_span(q, n * static_cast<int>(sizeof(HotQuote)));
 }
 ```
 
@@ -38474,6 +38521,31 @@ bool pre_trade_gate(OrderView& o) {
 }
 ```
 
+Cash, position, band, and rate gates sit in a fixed index order. The first gate that writes a reject code stops the rest. The reject code and text come from that gate alone; the order of the rail is the rule, so reordering changes the rule. A new gate appends a function pointer at the tail; existing gate bodies stay untouched.
+
+```cpp
+using GateFn = int32_t (*)(OrderView& o);
+
+struct GateRail {
+    GateFn fn[8]{};
+    int32_t tag[8]{};
+    int n{0};
+};
+
+int32_t run_rail(const GateRail& r, OrderView& o, int32_t* hit_tag) {
+    for (int i = 0; i < r.n; ++i) {
+        int32_t e = r.fn[i](o);
+        if (e != 0) {
+            *hit_tag = r.tag[i];
+            o.err = e;
+            return e;
+        }
+    }
+    *hit_tag = 0;
+    return 0;
+}
+```
+
 A plain per-minute counter reset jitters at bucket edges. Prefer a pre-sized timestamp vector: slide off entries older than one second, compare the window size to the limit, and keep the peak rate for monitoring. Keep separate instances for account×market and for global flow.
 
 ```cpp
@@ -49764,6 +49836,90 @@ RuleAct eval_buy_cap(const RuleRow& r, SlideBin& b, int64_t now_ms, int64_t add)
     int64_t s = sum_1m(b, now_ms) + add;
     if (s > r.limit) return r.act;
     push_1m(b, now_ms, add);
+    return RuleAct::Pass;
+}
+```
+
+AND, OR, NOT, and comparisons compile at load time into a fixed-width instruction stream: opcode, slot index or immediate, and a relative jump. The hot path evaluates integer slots only; it never looks up strings. A missing slot rejects the whole program at load. After a comparison yields false, `Not` flips only that computed flag; it must not turn an unloaded field into a pass. A tighten program hangs after the baseline rows and may only add rejects; it never overrides a baseline allow.
+
+```cpp
+enum class Op : uint8_t {
+    CmpGe = 1, CmpLe, Not, Jz, Jnz, Fail, Pass
+};
+
+struct Insn {
+    Op op{Op::Pass};
+    uint8_t a{0};
+    uint8_t b{255};  // 255 -> imm
+    int16_t rel{0};
+    int64_t imm{0};
+};
+
+struct Prog {
+    Insn code[32]{};
+    int n{0};
+    uint32_t ver{0};
+};
+
+bool slot_ok(const uint8_t* present, int nslot, uint8_t id) {
+    return id < nslot && present[id] != 0;
+}
+
+bool load_prog(Prog& p, const Insn* src, int n, const uint8_t* present, int nslot) {
+    if (n <= 0 || n > 32) return false;
+    for (int i = 0; i < n; ++i) {
+        if ((src[i].op == Op::CmpGe || src[i].op == Op::CmpLe) &&
+            !slot_ok(present, nslot, src[i].a))
+            return false;
+        if ((src[i].op == Op::CmpGe || src[i].op == Op::CmpLe) &&
+            src[i].b != 255 && !slot_ok(present, nslot, src[i].b))
+            return false;
+    }
+    for (int i = 0; i < n; ++i) p.code[i] = src[i];
+    p.n = n;
+    return true;
+}
+
+bool eval_prog(const Prog& p, const int64_t* slot) {
+    int64_t flag = 0;
+    for (int pc = 0; pc < p.n; ) {
+        const Insn& x = p.code[pc];
+        switch (x.op) {
+            case Op::CmpGe: {
+                int64_t rhs = (x.b == 255) ? x.imm : slot[x.b];
+                flag = slot[x.a] >= rhs ? 1 : 0;
+                ++pc;
+                break;
+            }
+            case Op::CmpLe: {
+                int64_t rhs = (x.b == 255) ? x.imm : slot[x.b];
+                flag = slot[x.a] <= rhs ? 1 : 0;
+                ++pc;
+                break;
+            }
+            case Op::Not:
+                flag = flag ? 0 : 1;
+                ++pc;
+                break;
+            case Op::Jz:
+                pc = flag ? pc + 1 : pc + x.rel;
+                break;
+            case Op::Jnz:
+                pc = flag ? pc + x.rel : pc + 1;
+                break;
+            case Op::Fail:
+                return false;
+            case Op::Pass:
+                return true;
+        }
+    }
+    return false;
+}
+
+RuleAct gate_then_tighten(const RuleRow& base, SlideBin& b, int64_t now_ms, int64_t add,
+                          const Prog& tight, const int64_t* slot) {
+    if (eval_buy_cap(base, b, now_ms, add) == RuleAct::Reject) return RuleAct::Reject;
+    if (!eval_prog(tight, slot)) return RuleAct::Reject;
     return RuleAct::Pass;
 }
 ```
