@@ -145,6 +145,7 @@
   - [55. Compute the full change set first, and publish after the write succeeds](#55-compute-the-full-change-set-first-and-publish-after-the-write-succeeds)
   - [56. A trade lets matching and settlement sit on different shards](#56-a-trade-lets-matching-and-settlement-sit-on-different-shards)
   - [57. Shard by product, aggregate on the shard, then merge on a joint node](#57-shard-by-product-aggregate-on-the-shard-then-merge-on-a-joint-node)
+  - [58. Divide and conquer: duty boundaries, collaboration contracts, and verification grain](#58-divide-and-conquer-duty-boundaries-collaboration-contracts-and-verification-grain)
 - [Business logic design-calculation](#business-logic-design-calculation)
   - [1. Log return (percent asymmetry)](#1-log-return-percent-asymmetry)
   - [2. Changes in state of market trends and volatility](#2-changes-in-state-of-market-trends-and-volatility)
@@ -16195,6 +16196,40 @@ struct LatencyTrace {
 };
 ```
 
+An end-to-end number shows that the path is slow; it does not name the stage to change. Stamp receive, decode, queue handoff, business work, encode, and send. The gap between two stamps on the same request is that stage's time. Percentiles computed separately on each stage do not add back to the end-to-end percentile, because a percentile is not additive. To find the bottleneck, collect the per-stage deltas from the same requests and take percentiles of those deltas. After the heavy stage is known, confirm it with isolated runs: I/O with business work off, codec with no socket, a queue with fixed message length, and compute with fixed input. When latency is stable at low load and the tail grows as load rises, rule out the network and the queue in that order before changing the business path.
+
+```cpp
+#include <cstdint>
+
+enum class Hop : uint8_t {
+    Recv = 0, Decode, HandOff, Biz, Encode, Send, HopCount
+};
+
+struct HopClock {
+    uint64_t tsc[static_cast<int>(HopCount)]{};
+};
+
+void hop_mark(HopClock& c, Hop h, uint64_t now) {
+    c.tsc[static_cast<int>(h)] = now;
+}
+
+uint64_t hop_span(const HopClock& c, Hop a, Hop b) {
+    return c.tsc[static_cast<int>(b)] - c.tsc[static_cast<int>(a)];
+}
+
+int decode_bench(const char* buf, int n, int64_t* px_out) {
+    int64_t px = 0;
+    int i = 0;
+    while (i < n && (buf[i] < '0' || buf[i] > '9')) ++i;
+    while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+        px = px * 10 + (buf[i] - '0');
+        ++i;
+    }
+    *px_out = px;
+    return n;
+}
+```
+
 **1. Ordinary struct: embed directly**
 
 ```cpp
@@ -19046,6 +19081,41 @@ bool take_fast(FastCursor& c, uint32_t seq, uint32_t delta) {
 }
 ```
 
+Logical module cuts and physical execution cuts are decided separately. A gateway may split, by duty, into connection handling, framing, decode, risk, and forward, while the hot path still chains those duties with in-process calls and shared buffers. Promoting every module to its own thread or process adds queue handoff, cross-core line movement, serialization, and copies. Draw the duty interfaces first, then decide threads and processes from isolation, scale, and the latency budget.
+
+```cpp
+#include <cstdint>
+
+struct FrameView {
+    const char* p{nullptr};
+    int n{0};
+};
+
+struct RiskIn {
+    uint64_t acct{0};
+    int64_t notional{0};
+};
+
+bool decode_frame(const FrameView& in, RiskIn& out);
+int32_t check_risk(const RiskIn& in);
+bool forward_frame(const FrameView& in);
+
+bool handle_inline(const FrameView& in) {
+    RiskIn r{};
+    if (!decode_frame(in, r)) return false;
+    if (check_risk(r) != 0) return false;
+    return forward_frame(in);
+}
+
+enum class Place : uint8_t { InProc = 0, CrossThread, CrossProc };
+
+Place pick_place(uint64_t hop_ns, uint64_t budget_ns, bool need_isolate) {
+    if (need_isolate) return Place::CrossProc;
+    if (hop_ns * 2 > budget_ns) return Place::InProc;
+    return Place::CrossThread;
+}
+```
+
 ### 47. Compile-time typestate: illegal ticket moves are unreachable by type
 
 With a runtime enum, illegal calls only fail behind a guard, and a terminal state can still expose `fill`. Encoding state as a type tag makes `TicketDraft` and `TicketLive` distinct types: `commit` lives only on draft, `apply_fill` only on live, and illegal calls fail at compile time. A transition consumes the old object and returns a new type, so the old binding cannot mutate state again. Read-only queries stay open for every tag. Tags are empty structs with no runtime storage. When there are many states or frequent rollbacks, keep typestate only for critical invariants such as “unvalidated tickets cannot submit”.
@@ -19097,6 +19167,40 @@ Ticket<TagDone> seal(Ticket<TagLive> t) {
 // apply_fill(std::move(live), 3);
 ```
 
+After typestate blocks illegal moves, access bounds can still be written as preconditions and postconditions. When the caller can prove at compile time that an index sits inside the length, the hot-path load can drop the runtime bounds check. A proof covers the written assumptions and properties: a weak assumption or a missing property can still pass and leave the business wrong. If the frontend mistranslates the source, later proofs hold on the wrong intermediate representation.
+
+```cpp
+#include <cstdint>
+#include <cstddef>
+
+struct Level {
+    int64_t px{0};
+    int64_t qty{0};
+};
+
+struct BookView {
+    Level lv[8]{};
+    int n{0};
+};
+
+bool idx_ok(const BookView& b, int i) {
+    return i >= 0 && i < b.n && b.n <= 8;
+}
+
+int64_t qty_at_checked(const BookView& b, int i) {
+    if (!idx_ok(b, i)) return 0;
+    return b.lv[i].qty;
+}
+
+int64_t qty_at_proven(const BookView& b, int i) {
+    return b.lv[i].qty;
+}
+
+int64_t take_best_bid(const BookView& b) {
+    if (b.n <= 0) return 0;
+    return qty_at_proven(b, 0);
+}
+```
 
 ### 48. Local quote ownership on the strategy hot path
 
@@ -19214,6 +19318,41 @@ bool cas_add(std::atomic<int64_t>& cell, int64_t d, int tries) {
       return true;
   }
   return false;
+}
+```
+
+After accounts are sharded, each account's state is owned by one shard thread. A product-level notional cap or a manager-level limit spans several accounts and cannot be enforced by each shard summing locally and rolling the total up later: two concurrent orders can both pass the local check and together breach the cap. Product capacity lives on its own sequence. A shard asks that sequence to reserve size, then updates the account and sends only after the reserve succeeds. A fill, or a definite reject, turns the reserve into used size or returns it. While the outcome is unknown, the reserve stays held.
+
+```cpp
+struct ProdCap {
+    int64_t cap{0};
+    int64_t used{0};
+    int64_t reserved{0};
+};
+
+bool prod_reserve(ProdCap& p, int64_t amt) {
+    if (amt <= 0) return false;
+    if (p.used + p.reserved + amt > p.cap) return false;
+    p.reserved += amt;
+    return true;
+}
+
+void prod_commit(ProdCap& p, int64_t amt) {
+    if (amt > p.reserved) amt = p.reserved;
+    p.reserved -= amt;
+    p.used += amt;
+}
+
+void prod_drop(ProdCap& p, int64_t amt) {
+    if (amt > p.reserved) amt = p.reserved;
+    p.reserved -= amt;
+}
+
+bool shard_try_open(CashCell& acct, ProdCap& prod, int64_t cash, int64_t notional) {
+    if (acct.bal < cash) return false;
+    if (!prod_reserve(prod, notional)) return false;
+    acct.bal -= cash;
+    return true;
 }
 ```
 
@@ -31241,6 +31380,159 @@ public:
 + **Caveat**: repeating groups that reuse the same tag will overwrite `entries_[tag]`; handle groups with group-aware storage
 
 
+**Compact JSON quotes: fewer field dispatches per message**
+
+Top-of-book JSON is usually compact, with a fixed field set. Most of the parse time sits in two places: each key or value re-enters dispatch, and each byte is compared or looked up. The hot path matches symbols and digits as ASCII, accumulates prices and sizes as fixed-point integers, and leaves field spans in the receive buffer with no string allocation. Folding the key, the value, and the trailing delimiter into one match cuts dispatches on one message from about twenty, when keys and values are separate, down to a handful. When the venue keeps field order stable, the fast path checks the expected keys in order and falls back to an order-free scan on mismatch. When quotes arrive far apart and the instruction cache and branch predictor are cold, matching only the keys and scanning each value by hand to the closing quote or the first non-digit byte is often cheaper. A missing required field, or an order the fast path rejects, returns failure and hands the buffer to the general scan.
+
+```cpp
+#include <cstdint>
+#include <string_view>
+
+struct TopView {
+    std::string_view sym{};
+    int64_t bid_px{0};
+    int64_t bid_qty{0};
+    int64_t ask_px{0};
+    int64_t ask_qty{0};
+    uint64_t upd{0};
+};
+
+bool is_ascii_alnum(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+int64_t parse_u64(const char*& p, const char* end) {
+    int64_t v = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        v = v * 10 + (*p - '0');
+        ++p;
+    }
+    return v;
+}
+
+int64_t parse_px4(const char*& p, const char* end) {
+    int64_t v = 0;
+    int scale = 0;
+    bool frac = false;
+    while (p < end && ((*p >= '0' && *p <= '9') || *p == '.')) {
+        if (*p == '.') { frac = true; ++p; continue; }
+        v = v * 10 + (*p - '0');
+        if (frac) ++scale;
+        ++p;
+    }
+    while (scale < 4) { v *= 10; ++scale; }
+    return v;
+}
+
+bool match_lit(const char*& p, const char* end, const char* lit) {
+    for (; *lit; ++lit, ++p) {
+        if (p >= end || *p != *lit) return false;
+    }
+    return true;
+}
+
+bool scan_sym(const char*& p, const char* end, std::string_view& out) {
+    if (p >= end || *p != '"') return false;
+    ++p;
+    const char* b = p;
+    while (p < end && is_ascii_alnum(*p)) ++p;
+    if (p >= end || *p != '"') return false;
+    out = std::string_view(b, static_cast<size_t>(p - b));
+    ++p;
+    return true;
+}
+
+bool scan_quoted_num(const char*& p, const char* end, int64_t& out, bool px) {
+    if (p >= end || *p != '"') return false;
+    ++p;
+    out = px ? parse_px4(p, end) : parse_u64(p, end);
+    if (p >= end || *p != '"') return false;
+    ++p;
+    return true;
+}
+
+bool parse_top_fixed(const char* buf, int n, TopView& o) {
+    const char* p = buf;
+    const char* end = buf + n;
+    if (!match_lit(p, end, "{\"k\":")) return false;
+    if (!scan_sym(p, end, o.sym)) return false;
+    if (!match_lit(p, end, ",\"bp\":")) return false;
+    if (!scan_quoted_num(p, end, o.bid_px, true)) return false;
+    if (!match_lit(p, end, ",\"bq\":")) return false;
+    if (!scan_quoted_num(p, end, o.bid_qty, false)) return false;
+    if (!match_lit(p, end, ",\"ap\":")) return false;
+    if (!scan_quoted_num(p, end, o.ask_px, true)) return false;
+    if (!match_lit(p, end, ",\"aq\":")) return false;
+    if (!scan_quoted_num(p, end, o.ask_qty, false)) return false;
+    if (!match_lit(p, end, ",\"u\":")) return false;
+    o.upd = static_cast<uint64_t>(parse_u64(p, end));
+    return p <= end;
+}
+
+bool parse_top(const char* buf, int n, TopView& o) {
+    if (parse_top_fixed(buf, n, o)) return true;
+    const char* p = buf;
+    const char* end = buf + n;
+    int got = 0;
+    while (p < end) {
+        if (*p != '"') { ++p; continue; }
+        const char* k = ++p;
+        while (p < end && *p != '"') ++p;
+        if (p + 1 >= end || p[1] != ':') return false;
+        std::string_view key(k, static_cast<size_t>(p - k));
+        p += 2;
+        if (key == "k") {
+            if (!scan_sym(p, end, o.sym)) return false;
+            ++got;
+        } else if (key == "bp") {
+            if (!scan_quoted_num(p, end, o.bid_px, true)) return false;
+            ++got;
+        } else if (key == "bq") {
+            if (!scan_quoted_num(p, end, o.bid_qty, false)) return false;
+            ++got;
+        } else if (key == "ap") {
+            if (!scan_quoted_num(p, end, o.ask_px, true)) return false;
+            ++got;
+        } else if (key == "aq") {
+            if (!scan_quoted_num(p, end, o.ask_qty, false)) return false;
+            ++got;
+        } else if (key == "u") {
+            o.upd = static_cast<uint64_t>(parse_u64(p, end));
+            ++got;
+        } else {
+            while (p < end && *p != ',' && *p != '}') ++p;
+        }
+    }
+    return got >= 6;
+}
+```
+
+`\w` and `\d` compile as Unicode and grow the state machine for multi-byte letters. Quote fields are ASCII, so writing the classes as `[0-9A-Za-z_]` and `[0-9]` can drop the state count from hundreds to tens and cut compares on the hot path. A delimiter kept as a skip rule still pays one dispatch per comma; folding the comma into the key match removes those skips. A continuous replay measures throughput. Stretching the gap, then disturbing the instruction cache and branch predictor before the parse, is closer to a cold quote arrival. Changing only alignment on the same source can move measured latency by a few percent; compare schemes on the median of several alignments.
+
+```cpp
+bool is_ascii_digit(char c) { return c >= '0' && c <= '9'; }
+
+bool is_ascii_word(char c) {
+    return is_ascii_digit(c) || (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z') || c == '_';
+}
+
+int skip_seps(const char*& p, const char* end) {
+    int n = 0;
+    while (p < end && (*p == ',' || *p == ' ' || *p == '{' || *p == '}' ||
+                       *p == ':' || *p == '\t')) {
+        ++p;
+        ++n;
+    }
+    return n;
+}
+
+bool eat_key_with_comma(const char*& p, const char* end, const char* key) {
+    if (p < end && *p == ',') ++p;
+    return match_lit(p, end, key);
+}
+```
+
 **The stop bit is the high bit, and the high group is sent first**
 
 An unsigned integer goes out in 7-bit groups. Each group occupies the low 7 bits of a byte. A high bit of 1 ends the integer. A high bit of 0 means another group follows. The high group is sent first. 0 is `80`, 127 is `FF`, 128 is `01 80`, and 300 is `02 AC`. All-ones in 64 bits occupies 10 bytes. A fixed-width integer occupies 8. The wire is shorter when values stay small, or when a price is first reduced to the gap from the previous price. The gap makes the number small. The stop bit then writes that small number in fewer bytes.
@@ -32352,6 +32644,67 @@ RMS is responsible for monitoring and managing trading risks.
 5. **Risk Alarm**: When the risk indicator exceeds the preset threshold, an alarm notification is sent
 6. **Risk Report**: Generate a risk report to show the current risk status
 
+Risk math is split into four layers. Factors hold base state such as position, working quantity, and last price. Indicators compute market value, estimated market value, and concentration from those factors. Conditions compare an indicator with a threshold. Rules combine conditions and emit a reject or a pass. A fill updates only the factors it touches, then refreshes the indicators that depend on those factors. An indicator that is not dirty keeps its last value. Conditions and rules read the refreshed indicators and do not recompute market value from the position on their own.
+
+```cpp
+#include <cstdint>
+
+struct PosFact {
+    int64_t pos{0};
+    int64_t pending{0};
+    int64_t last_px{0};
+};
+
+struct MvInd {
+    int64_t live_mv{0};
+    int64_t est_mv{0};
+    uint8_t dirty{1};
+};
+
+void on_fill_fact(PosFact& f, MvInd& m, int64_t fill_qty, int64_t px) {
+    f.pos += fill_qty;
+    f.pending -= fill_qty;
+    f.last_px = px;
+    m.dirty = 1;
+}
+
+void refresh_mv(const PosFact& f, MvInd& m) {
+    if (!m.dirty) return;
+    m.live_mv = f.pos * f.last_px;
+    m.est_mv = (f.pos + f.pending) * f.last_px;
+    m.dirty = 0;
+}
+
+bool cond_est_cap(const MvInd& m, int64_t cap) {
+    return m.est_mv <= cap;
+}
+
+bool rule_open(const PosFact& f, MvInd& m, int64_t cap, int64_t add_qty) {
+    refresh_mv(f, m);
+    int64_t est = (f.pos + f.pending + add_qty) * f.last_px;
+    return cond_est_cap(m, cap) && est <= cap;
+}
+```
+
+Pre-trade checks sit on the order path and run incremental math synchronously, under the tightest latency bound. Intra-day risk runs as a stream or a short batch over the session. Post-trade risk scans history, where latency can be looser. The three paths share factor definitions, indicator formulas, and threshold meaning, while the execution engine and the state store stay separate, so the same indicator uses one formula before and after the trade.
+
+```cpp
+enum class RiskPhase : uint8_t { Pre = 0, Intra, Post };
+
+struct PhasePlan {
+    RiskPhase phase{RiskPhase::Pre};
+    int64_t tick_ms{0};
+};
+
+bool on_order_path(const PhasePlan& p) {
+    return p.phase == RiskPhase::Pre;
+}
+
+bool due_batch(const PhasePlan& p, int64_t now_ms, int64_t last_ms) {
+    if (p.phase == RiskPhase::Pre) return false;
+    return now_ms - last_ms >= p.tick_ms;
+}
+```
 
 **Core Data Structure**
 
@@ -36354,6 +36707,46 @@ struct TimeTriple {
 }
 ```
 
+Several venue protocols times several implementation languages, if each pair is hand-coded, grow maintenance with the product of protocol count and language count. Collect field layout, lengths, enums, and required-field rules into one language-neutral description, then generate codecs and bounds checks per language. A new protocol mainly edits the description; a new language mainly edits the backend. The hot path still uses the generated fixed offsets and does not interpret the description text on the send path.
+
+```cpp
+#include <cstdint>
+
+enum class WireTy : uint8_t { U16 = 1, I32, I64, Char8 };
+
+struct FieldSpec {
+    uint16_t tag{0};
+    uint16_t off{0};
+    uint8_t width{0};
+    WireTy ty{WireTy::I32};
+    uint8_t required{0};
+};
+
+struct MsgSpec {
+    uint16_t msg_id{0};
+    uint16_t nbytes{0};
+    FieldSpec f[16]{};
+    uint8_t n{0};
+};
+
+bool spec_ok(const MsgSpec& m) {
+    uint16_t end = 0;
+    for (uint8_t i = 0; i < m.n; ++i) {
+        if (m.f[i].off + m.f[i].width > m.nbytes) return false;
+        if (m.f[i].off < end) return false;
+        end = uint16_t(m.f[i].off + m.f[i].width);
+    }
+    return m.nbytes > 0;
+}
+
+int64_t load_i64(const uint8_t* buf, const FieldSpec& f) {
+    int64_t v = 0;
+    for (uint8_t i = 0; i < f.width; ++i)
+        v |= int64_t(buf[f.off + i]) << (8 * i);
+    return v;
+}
+```
+
 
 ### 15. Pre-serialized ordersPre-serialized orders means building the **on-the-wire byte template** off the hot path (symbol load, session ready, config changes) and, at send time, **patching in place** only fields that change every order (e.g. `ClOrdID`, price, quantity, timestamps, checksum/signature slots). This avoids full string formatting, repeated tag walks, and allocations on the decision→send path. On the binary side, [FIX Simple Binary Encoding (SBE)](https://github.com/FIXTradingCommunity/fix-simple-binary-encoding) emphasizes fixed layouts and offset-based access for low-latency encode/decode (see its [Introduction](https://github.com/FIXTradingCommunity/fix-simple-binary-encoding/blob/master/v1-0-RC3/doc/01Introduction.md)). Open-source stacks such as [fixpp](https://github.com/sashamakarenko/fixpp) often reuse message buffers and update only fields that change.
 
@@ -38738,6 +39131,37 @@ void drop_late(std::unordered_map<uint64_t, Inflight>& wait, int64_t now, int64_
         if (it->second.opening) q.lots_left += it->second.qty - it->second.done;
         else q.cancel_left += 1;
         it = wait.erase(it);
+    }
+}
+```
+
+Once risk has frozen size, a failed write or a wait that times out must not put that freeze back into free size. The far side may already have accepted the order; the local process simply has no receipt yet. The sender keeps the client id and marks the outcome unknown. The freeze stays held until an order report, an explicit query, or a reconcile produces a terminal state. Size may return at once only when the bytes never left the local send buffer.
+
+```cpp
+enum class SendFate : uint8_t { NotSent = 0, Unknown, Acked, Rejected };
+
+struct HoldRec {
+    uint64_t cl_ord{0};
+    int64_t frozen{0};
+    SendFate fate{SendFate::NotSent};
+};
+
+void on_write_fail(HoldRec& h, OpenQuota& q, bool left_host) {
+    if (!left_host) {
+        q.lots_left += h.frozen;
+        h.frozen = 0;
+        h.fate = SendFate::NotSent;
+        return;
+    }
+    h.fate = SendFate::Unknown;
+}
+
+void on_final(HoldRec& h, OpenQuota& q, bool rejected, int64_t filled) {
+    if (h.fate == SendFate::Unknown || h.fate == SendFate::Acked) {
+        int64_t back = rejected ? h.frozen : (h.frozen - filled);
+        if (back > 0) q.lots_left += back;
+        h.frozen = 0;
+        h.fate = rejected ? SendFate::Rejected : SendFate::Acked;
     }
 }
 ```
@@ -41455,6 +41879,34 @@ bool peek_then_take_racy(int32_t& free_lots, int32_t& filled) {
 }
 ```
 
+Tests find defects; they do not prove absence of defects. Unit tests cover ordinary inputs, empty values, bounds, and error branches. Property tests throw many random inputs at a rule that must always hold, such as every legal index staying in range. Mutation tests deliberately break the implementation; if the tests still pass, the cases never constrained the behavior. Implementation and tests should not come from the same generation pass, or both will follow the same misunderstanding. Static types, compiler warnings, and static analysis catch another layer before merge. Modules whose properties are crisp and whose failure cost is high can hand invariants to a prover or an exhaustive state machine. A proof holds for the model and the written properties. Concurrency, the operating system, and the NIC are hard to model in full, so rollout, monitoring, and rollback still close the loop in production.
+
+```cpp
+#include <cstdint>
+
+bool prop_no_overfill(int64_t leaves, int64_t fill) {
+    if (fill < 0 || fill > leaves) return true;
+    int64_t left = leaves - fill;
+    return left >= 0 && left <= leaves;
+}
+
+int64_t apply_fill_ok(int64_t leaves, int64_t fill) {
+    if (fill <= 0 || fill > leaves) return leaves;
+    return leaves - fill;
+}
+
+int64_t apply_fill_mutant(int64_t leaves, int64_t fill) {
+    return leaves - fill;
+}
+
+bool mutation_caught(int64_t leaves, int64_t fill) {
+    int64_t a = apply_fill_ok(leaves, fill);
+    int64_t b = apply_fill_mutant(leaves, fill);
+    if (fill > leaves) return a != b;
+    return a == b;
+}
+```
+
 
 ### 46. One live order aligns a futures target, and split today-yesterday books close yesterday first
 A contract can carry several strategy contexts. Each context returns an integer target, and the contract target is their sum. The core keeps one unfinished order on that contract and uses it to move the real long and the real short to the target size. A buy takes the ask. A sell hits the bid. An exchange that stores today and yesterday in separate fields sends close-yesterday first. An exchange that stores the position as one number covers the whole side with one plain close.
@@ -42814,6 +43266,59 @@ bool over_limit(const JointSum& j, int64_t limit_bps) {
 
 int64_t step_prod(int64_t a, int64_t b, int64_t da, int64_t db, int64_t ab) {
   return ab + a * db + da * b + da * db;
+}
+```
+
+### 58. Divide and conquer: duty boundaries, collaboration contracts, and verification grain
+
+The hard part of a trading path is often not one function, but protocol, risk, account state, and latency constraints tangled together. Split by duty: ingress, codec, risk decision, ledger, and forward each keep a clear input and output. Stop splitting when a subproblem is simple enough to implement and verify alone. Business rules that belong to the domain do not disappear; architecture is there to hold down duplicate implementations, cyclic dependencies, shared state with no owner, and extra cross-process copies.
+
+After the modules are cut, write the collaboration contracts. The interface contract states the call and the return. The data contract states field units, precision, and version. The state contract states who owns the state and when it becomes visible. The order contract states whether events are ordered and how reordering is handled. The idempotency contract states whether a repeated request may apply a second side effect. The time contract states whether a result is still valid after a timeout. The failure contract states retry and compensation. The consistency contract states which invariants must always hold. If risk reservation and order send leave those contracts unwritten, complexity moves from inside the modules onto the joints.
+
+Testability is a reverse check on the cut. Estimated position should be unit-testable from opening size, fills, and working size alone; a codec should not need a live TCP session. After local tests pass, integration still has to cover reservation success with send failure, retry after timeout, and fill versus ack arriving out of order. Split too far and interface count, handoffs, and runtime copies raise the total cost again. On a low-latency path, one extra cross-core handoff often costs more than a few lines saved inside a module.
+
+```cpp
+#include <cstdint>
+
+enum class Ctl : uint8_t { Iface = 1, Data, State, Order, Idem, Time, Fail, Inv };
+
+struct ContractBits {
+    uint8_t mask{0};
+};
+
+void need(ContractBits& c, Ctl k) { c.mask = uint8_t(c.mask | (1u << uint8_t(k))); }
+
+bool contracts_ready(const ContractBits& c) {
+    const uint8_t all = 0xFEu;
+    return (c.mask & all) == all;
+}
+
+struct RetryKey {
+    uint64_t acct{0};
+    uint64_t cl_ord{0};
+};
+
+struct SeenTab {
+    RetryKey k[64]{};
+    uint8_t used[64]{};
+};
+
+bool seen_or_mark(SeenTab& t, const RetryKey& r) {
+    uint32_t h = uint32_t(r.acct ^ r.cl_ord) & 63u;
+    for (int i = 0; i < 64; ++i) {
+        uint32_t s = (h + uint32_t(i)) & 63u;
+        if (!t.used[s]) {
+            t.k[s] = r;
+            t.used[s] = 1;
+            return false;
+        }
+        if (t.k[s].acct == r.acct && t.k[s].cl_ord == r.cl_ord) return true;
+    }
+    return true;
+}
+
+int64_t est_pos(int64_t open_pos, int64_t fill, int64_t pending) {
+    return open_pos + fill + pending;
 }
 ```
 

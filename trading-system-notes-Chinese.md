@@ -145,6 +145,7 @@ English version：[https://github.com/zzxscodes/trading-system-notes/blob/main/t
   - [55. 下单先算完全部变更，写入成功以后再发布](#55-下单先算完全部变更写入成功以后再发布)
   - [56. 成交把撮合和结算拆到不同分片](#56-成交把撮合和结算拆到不同分片)
   - [57. 按产品分片，片内先汇总再在联合节点合并](#57-按产品分片片内先汇总再在联合节点合并)
+  - [58. 分而治之：职责边界、协作契约与验证粒度](#58-分而治之职责边界协作契约与验证粒度)
 - [业务逻辑设计-计算](#业务逻辑设计-计算)
   - [1. 对数收益率(百分比非对称性)](#1-对数收益率百分比非对称性)
   - [2. 市场趋势和波动率的状态变化](#2-市场趋势和波动率的状态变化)
@@ -16166,6 +16167,40 @@ struct LatencyTrace {
 };
 ```
 
+端到端时延只能说明整条链路偏慢，无法单独指向优化位置。在收包、解码、队列交接、业务处理、编码和发包处分别记录时间戳，同一次请求上相邻两点之差即为该段耗时。各段各自算出的分位数不能直接相加还原端到端分位数，因为分位数不可加；判断瓶颈时，应对同一次请求的分段耗时做分布统计。占比偏高的段确定之后，再用隔离实验核对：关闭业务只测收发，不建连接只测编解码，固定报文长度只测队列，固定输入只测计算。低负载时延稳定、负载升高后尾部变差时，按该顺序排除网络与队列，再改业务路径。
+
+```cpp
+#include <cstdint>
+
+enum class Hop : uint8_t {
+    Recv = 0, Decode, HandOff, Biz, Encode, Send, HopCount
+};
+
+struct HopClock {
+    uint64_t tsc[static_cast<int>(HopCount)]{};
+};
+
+void hop_mark(HopClock& c, Hop h, uint64_t now) {
+    c.tsc[static_cast<int>(h)] = now;
+}
+
+uint64_t hop_span(const HopClock& c, Hop a, Hop b) {
+    return c.tsc[static_cast<int>(b)] - c.tsc[static_cast<int>(a)];
+}
+
+int decode_bench(const char* buf, int n, int64_t* px_out) {
+    int64_t px = 0;
+    int i = 0;
+    while (i < n && (buf[i] < '0' || buf[i] > '9')) ++i;
+    while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+        px = px * 10 + (buf[i] - '0');
+        ++i;
+    }
+    *px_out = px;
+    return n;
+}
+```
+
 **1. 普通结构：直接内嵌**
 
 ```cpp
@@ -19014,6 +19049,41 @@ bool take_fast(FastCursor& c, uint32_t seq, uint32_t delta) {
 }
 ```
 
+逻辑模块边界与物理执行边界分开决定。网关可以在职责上拆成连接管理、组帧、解码、风控、转发，热路径仍可用同一进程内的函数调用和共享缓冲把这些职责串起来。过早把每个模块做成独立线程或独立进程，会额外引入队列交接、跨核缓存行迁移、序列化和拷贝。先按职责划清接口，再按故障隔离、扩容和时延预算决定是否拆线程或拆进程。
+
+```cpp
+#include <cstdint>
+
+struct FrameView {
+    const char* p{nullptr};
+    int n{0};
+};
+
+struct RiskIn {
+    uint64_t acct{0};
+    int64_t notional{0};
+};
+
+bool decode_frame(const FrameView& in, RiskIn& out);
+int32_t check_risk(const RiskIn& in);
+bool forward_frame(const FrameView& in);
+
+bool handle_inline(const FrameView& in) {
+    RiskIn r{};
+    if (!decode_frame(in, r)) return false;
+    if (check_risk(r) != 0) return false;
+    return forward_frame(in);
+}
+
+enum class Place : uint8_t { InProc = 0, CrossThread, CrossProc };
+
+Place pick_place(uint64_t hop_ns, uint64_t budget_ns, bool need_isolate) {
+    if (need_isolate) return Place::CrossProc;
+    if (hop_ns * 2 > budget_ns) return Place::InProc;
+    return Place::CrossThread;
+}
+```
+
 ### 47. 编译期类型态：非法订单迁移在类型上不可达
 
 运行时用枚举记状态时，非法调用只能靠守卫返回错误，终态上仍可能写出 `fill`。把状态做成类型标签后，`TicketDraft` 与 `TicketLive` 是不同类型：`commit` 只挂在草稿态，`apply_fill` 只挂在在场态，非法调用在编译期失败。迁移消费旧对象并返回新类型，旧绑定不能再用来改状态。只读查询对任意状态开放。标签是空结构体，不占运行时存储。状态很多或频繁回退时不必全量类型态，可只把“未校验不可提交”这类关键不变量收成一层类型包装。
@@ -19065,6 +19135,40 @@ Ticket<TagDone> seal(Ticket<TagLive> t) {
 // apply_fill(std::move(live), 3);
 ```
 
+类型态约束非法迁移之后，访问边界仍可用前置条件与后置条件表达。调用方若能在编译期证明下标落在长度内，热路径上的数组读取可以去掉运行时越界检查。证明覆盖的是写下的假设与性质：假设写弱、性质写漏，通过证明也不等于业务正确。前端若把源码译错，后续证明会对着错误的中间表示成立。
+
+```cpp
+#include <cstdint>
+#include <cstddef>
+
+struct Level {
+    int64_t px{0};
+    int64_t qty{0};
+};
+
+struct BookView {
+    Level lv[8]{};
+    int n{0};
+};
+
+bool idx_ok(const BookView& b, int i) {
+    return i >= 0 && i < b.n && b.n <= 8;
+}
+
+int64_t qty_at_checked(const BookView& b, int i) {
+    if (!idx_ok(b, i)) return 0;
+    return b.lv[i].qty;
+}
+
+int64_t qty_at_proven(const BookView& b, int i) {
+    return b.lv[i].qty;
+}
+
+int64_t take_best_bid(const BookView& b) {
+    if (b.n <= 0) return 0;
+    return qty_at_proven(b, 0);
+}
+```
 
 ### 48. 策略热路径本地报价所有权
 
@@ -19182,6 +19286,41 @@ bool cas_add(std::atomic<int64_t>& cell, int64_t d, int tries) {
       return true;
   }
   return false;
+}
+```
+
+按账户分片后，账户内状态由本分片单线程维护。产品级累计金额、管理人级限额跨越多个账户，不能由各分片各自累加后再异步汇总：两笔并发委托可能同时通过局部检查，合计突破上限。产品额度由单独一条序列持有。分片先向该序列申请预留，预留成功后改本账户状态并外发；成交或明确失败后再把预留转为已用或退回。结果未知期间，预留保持占用。
+
+```cpp
+struct ProdCap {
+    int64_t cap{0};
+    int64_t used{0};
+    int64_t reserved{0};
+};
+
+bool prod_reserve(ProdCap& p, int64_t amt) {
+    if (amt <= 0) return false;
+    if (p.used + p.reserved + amt > p.cap) return false;
+    p.reserved += amt;
+    return true;
+}
+
+void prod_commit(ProdCap& p, int64_t amt) {
+    if (amt > p.reserved) amt = p.reserved;
+    p.reserved -= amt;
+    p.used += amt;
+}
+
+void prod_drop(ProdCap& p, int64_t amt) {
+    if (amt > p.reserved) amt = p.reserved;
+    p.reserved -= amt;
+}
+
+bool shard_try_open(CashCell& acct, ProdCap& prod, int64_t cash, int64_t notional) {
+    if (acct.bal < cash) return false;
+    if (!prod_reserve(prod, notional)) return false;
+    acct.bal -= cash;
+    return true;
 }
 ```
 
@@ -31238,6 +31377,159 @@ public:
 + **注意**：重复组同一 tag 多次出现时，简单 `entries_[tag]` 会被后者覆盖，需按组语义单独处理
 
 
+**紧凑 JSON 行情：降低字段分派次数**
+
+最优买卖价一类 JSON 行情通常无空白、字段集合固定。解析耗时主要来自两处：每识别一个键或值都要重新进入分派；每读入一个字节做一次比较或查表。热路径按 ASCII 匹配代码与数字，价格和数量用定点整数累加，字段区间直接落在收包缓冲上，不分配字符串。将键、值与尾部分隔符并入同一次匹配后，单条消息的分派次数由键值分离时的约二十次降到个位数。协议保证字段顺序时，快路径按预定键依次核对，失配后转入不限顺序的扫描。行情间隔较长、指令缓存与分支预测容易失效时，可以只匹配键名，值由手写循环读到结束引号或非数字字节。顺序或必填字段对不上时返回失败，由通用扫描接手。
+
+```cpp
+#include <cstdint>
+#include <string_view>
+
+struct TopView {
+    std::string_view sym{};
+    int64_t bid_px{0};
+    int64_t bid_qty{0};
+    int64_t ask_px{0};
+    int64_t ask_qty{0};
+    uint64_t upd{0};
+};
+
+bool is_ascii_alnum(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+int64_t parse_u64(const char*& p, const char* end) {
+    int64_t v = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        v = v * 10 + (*p - '0');
+        ++p;
+    }
+    return v;
+}
+
+int64_t parse_px4(const char*& p, const char* end) {
+    int64_t v = 0;
+    int scale = 0;
+    bool frac = false;
+    while (p < end && ((*p >= '0' && *p <= '9') || *p == '.')) {
+        if (*p == '.') { frac = true; ++p; continue; }
+        v = v * 10 + (*p - '0');
+        if (frac) ++scale;
+        ++p;
+    }
+    while (scale < 4) { v *= 10; ++scale; }
+    return v;
+}
+
+bool match_lit(const char*& p, const char* end, const char* lit) {
+    for (; *lit; ++lit, ++p) {
+        if (p >= end || *p != *lit) return false;
+    }
+    return true;
+}
+
+bool scan_sym(const char*& p, const char* end, std::string_view& out) {
+    if (p >= end || *p != '"') return false;
+    ++p;
+    const char* b = p;
+    while (p < end && is_ascii_alnum(*p)) ++p;
+    if (p >= end || *p != '"') return false;
+    out = std::string_view(b, static_cast<size_t>(p - b));
+    ++p;
+    return true;
+}
+
+bool scan_quoted_num(const char*& p, const char* end, int64_t& out, bool px) {
+    if (p >= end || *p != '"') return false;
+    ++p;
+    out = px ? parse_px4(p, end) : parse_u64(p, end);
+    if (p >= end || *p != '"') return false;
+    ++p;
+    return true;
+}
+
+bool parse_top_fixed(const char* buf, int n, TopView& o) {
+    const char* p = buf;
+    const char* end = buf + n;
+    if (!match_lit(p, end, "{\"k\":")) return false;
+    if (!scan_sym(p, end, o.sym)) return false;
+    if (!match_lit(p, end, ",\"bp\":")) return false;
+    if (!scan_quoted_num(p, end, o.bid_px, true)) return false;
+    if (!match_lit(p, end, ",\"bq\":")) return false;
+    if (!scan_quoted_num(p, end, o.bid_qty, false)) return false;
+    if (!match_lit(p, end, ",\"ap\":")) return false;
+    if (!scan_quoted_num(p, end, o.ask_px, true)) return false;
+    if (!match_lit(p, end, ",\"aq\":")) return false;
+    if (!scan_quoted_num(p, end, o.ask_qty, false)) return false;
+    if (!match_lit(p, end, ",\"u\":")) return false;
+    o.upd = static_cast<uint64_t>(parse_u64(p, end));
+    return p <= end;
+}
+
+bool parse_top(const char* buf, int n, TopView& o) {
+    if (parse_top_fixed(buf, n, o)) return true;
+    const char* p = buf;
+    const char* end = buf + n;
+    int got = 0;
+    while (p < end) {
+        if (*p != '"') { ++p; continue; }
+        const char* k = ++p;
+        while (p < end && *p != '"') ++p;
+        if (p + 1 >= end || p[1] != ':') return false;
+        std::string_view key(k, static_cast<size_t>(p - k));
+        p += 2;
+        if (key == "k") {
+            if (!scan_sym(p, end, o.sym)) return false;
+            ++got;
+        } else if (key == "bp") {
+            if (!scan_quoted_num(p, end, o.bid_px, true)) return false;
+            ++got;
+        } else if (key == "bq") {
+            if (!scan_quoted_num(p, end, o.bid_qty, false)) return false;
+            ++got;
+        } else if (key == "ap") {
+            if (!scan_quoted_num(p, end, o.ask_px, true)) return false;
+            ++got;
+        } else if (key == "aq") {
+            if (!scan_quoted_num(p, end, o.ask_qty, false)) return false;
+            ++got;
+        } else if (key == "u") {
+            o.upd = static_cast<uint64_t>(parse_u64(p, end));
+            ++got;
+        } else {
+            while (p < end && *p != ',' && *p != '}') ++p;
+        }
+    }
+    return got >= 6;
+}
+```
+
+规则里的 `\w`、`\d` 按 Unicode 编译时，状态机会为多字节文字膨胀。行情字段只含 ASCII，字符类写成 `[0-9A-Za-z_]` 与 `[0-9]` 后，状态数可以从数百降到数十，热路径比较次数随之下降。分隔符单独作为跳过规则时，每个逗号仍要付一次分派；把逗号写进键的匹配串，可以去掉这些跳过。连续回放测吞吐，间隔拉长、先扰动指令缓存与分支预测再解析，更接近行情冷启动。同一份源码只改对齐，测得时延也会差几个百分点，对比方案时取多种对齐的中位。
+
+```cpp
+bool is_ascii_digit(char c) { return c >= '0' && c <= '9'; }
+
+bool is_ascii_word(char c) {
+    return is_ascii_digit(c) || (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z') || c == '_';
+}
+
+int skip_seps(const char*& p, const char* end) {
+    int n = 0;
+    while (p < end && (*p == ',' || *p == ' ' || *p == '{' || *p == '}' ||
+                       *p == ':' || *p == '\t')) {
+        ++p;
+        ++n;
+    }
+    return n;
+}
+
+bool eat_key_with_comma(const char*& p, const char* end, const char* key) {
+    if (p < end && *p == ',') ++p;
+    return match_lit(p, end, key);
+}
+```
+
 **停位在最高位，高位组先发出**
 
 无符号整数按 7 位一组发送。一组放在一个字节的低 7 位，最高位为 1 表示这个整数结束，为 0 表示后面还有一组。高位的组先发送。0 编成 `80`，127 编成 `FF`，128 编成 `01 80`，300 编成 `02 AC`。64 位全 1 占 10 个字节，定长整数占 8 个字节。字段经常很小，或者价格先收成相邻差分，线上的字节才会少下来。差分把数变小，停位编码再把小的数写成较少的字节。
@@ -32343,6 +32635,67 @@ RMS负责监控和管理交易风险。
 5. **风险告警**：当风险指标超过预设阈值时，发送告警通知
 6. **风险报告**：生成风险报告，展示当前的风险状况
 
+风控计算按四层组织。因子层维护持仓、在途数量、最新价等基础状态。指标层由因子计算持仓市值、预估持仓市值、集中度。条件层将指标与阈值比较。规则层组合若干条件，并给出拦截或放行。成交事件到达时，只更新受影响的因子，并刷新依赖这些因子的指标；未标记为脏的指标沿用上次结果。条件与规则读取已刷新的指标，不再各自从持仓重算市值。
+
+```cpp
+#include <cstdint>
+
+struct PosFact {
+    int64_t pos{0};
+    int64_t pending{0};
+    int64_t last_px{0};
+};
+
+struct MvInd {
+    int64_t live_mv{0};
+    int64_t est_mv{0};
+    uint8_t dirty{1};
+};
+
+void on_fill_fact(PosFact& f, MvInd& m, int64_t fill_qty, int64_t px) {
+    f.pos += fill_qty;
+    f.pending -= fill_qty;
+    f.last_px = px;
+    m.dirty = 1;
+}
+
+void refresh_mv(const PosFact& f, MvInd& m) {
+    if (!m.dirty) return;
+    m.live_mv = f.pos * f.last_px;
+    m.est_mv = (f.pos + f.pending) * f.last_px;
+    m.dirty = 0;
+}
+
+bool cond_est_cap(const MvInd& m, int64_t cap) {
+    return m.est_mv <= cap;
+}
+
+bool rule_open(const PosFact& f, MvInd& m, int64_t cap, int64_t add_qty) {
+    refresh_mv(f, m);
+    int64_t est = (f.pos + f.pending + add_qty) * f.last_px;
+    return cond_est_cap(m, cap) && est <= cap;
+}
+```
+
+事前检查位于委托路径，同步做增量计算，时延约束最紧。事中按流或短周期批处理当日风险。事后扫描历史数据，时延约束相对宽松。三套路径共用因子定义、指标口径和阈值语义，执行引擎与状态存储分开，保证同一指标在事前与事后使用同一计算口径。
+
+```cpp
+enum class RiskPhase : uint8_t { Pre = 0, Intra, Post };
+
+struct PhasePlan {
+    RiskPhase phase{RiskPhase::Pre};
+    int64_t tick_ms{0};
+};
+
+bool on_order_path(const PhasePlan& p) {
+    return p.phase == RiskPhase::Pre;
+}
+
+bool due_batch(const PhasePlan& p, int64_t now_ms, int64_t last_ms) {
+    if (p.phase == RiskPhase::Pre) return false;
+    return now_ms - last_ms >= p.tick_ms;
+}
+```
 
 **核心数据结构**
 
@@ -36340,6 +36693,46 @@ struct TimeTriple {
 }
 ```
 
+多种交易所协议再乘多种实现语言，若按组合各自手写编解码，维护量随协议数与语言数相乘增长。把协议字段、长度、枚举和必填约束收成一份与语言无关的语义描述，再为每种语言生成编解码与边界检查，新增一种协议主要改描述，新增一种语言主要改后端。热路径仍走生成后的定长偏移访问，不在发单路径上解释描述文本。
+
+```cpp
+#include <cstdint>
+
+enum class WireTy : uint8_t { U16 = 1, I32, I64, Char8 };
+
+struct FieldSpec {
+    uint16_t tag{0};
+    uint16_t off{0};
+    uint8_t width{0};
+    WireTy ty{WireTy::I32};
+    uint8_t required{0};
+};
+
+struct MsgSpec {
+    uint16_t msg_id{0};
+    uint16_t nbytes{0};
+    FieldSpec f[16]{};
+    uint8_t n{0};
+};
+
+bool spec_ok(const MsgSpec& m) {
+    uint16_t end = 0;
+    for (uint8_t i = 0; i < m.n; ++i) {
+        if (m.f[i].off + m.f[i].width > m.nbytes) return false;
+        if (m.f[i].off < end) return false;
+        end = uint16_t(m.f[i].off + m.f[i].width);
+    }
+    return m.nbytes > 0;
+}
+
+int64_t load_i64(const uint8_t* buf, const FieldSpec& f) {
+    int64_t v = 0;
+    for (uint8_t i = 0; i < f.width; ++i)
+        v |= int64_t(buf[f.off + i]) << (8 * i);
+    return v;
+}
+```
+
 
 ### 15. 预序列化订单预序列化订单指在**非热路径**（合约加载、会话就绪、配置变更时）预先构造好发往交易所/柜台的 **wire 字节模板**（FIX tag-value、FIXP/SBE 等二进制帧、或自有 UDP/TCP 载荷），在真正下单的热路径上**仅原地改写**每次必变的字段（如 `ClOrdID`、价格、数量、时间戳、校验和/签名占位等），从而避免在决策→发送路径上做全量字符串格式化、重复遍历标签或频繁分配。业界二进制协议侧，[FIX Simple Binary Encoding (SBE)](https://github.com/FIXTradingCommunity/fix-simple-binary-encoding) 强调定长/按偏移访问、适合低延迟编解码（参见其 [Introduction 文档](https://github.com/FIXTradingCommunity/fix-simple-binary-encoding/blob/master/v1-0-RC3/doc/01Introduction.md)）。开源侧如 [fixpp](https://github.com/sashamakarenko/fixpp) 等面向延迟敏感场景的 FIX 生成库，也常见「复用报文对象、只更新变化字段」的用法说明。
 
@@ -38724,6 +39117,37 @@ void drop_late(std::unordered_map<uint64_t, Inflight>& wait, int64_t now, int64_
         if (it->second.opening) q.lots_left += it->second.qty - it->second.done;
         else q.cancel_left += 1;
         it = wait.erase(it);
+    }
+}
+```
+
+风控完成额度冻结后，若报单写出失败或等待应答超时，不能立即把冻结额加回可用额度。对端可能已经收下委托，本地只是尚未收到回执。发送侧保留客户号，并将状态标为结果未知；冻结额继续占用，直到订单回报、主动查询或对账给出终态。报文尚未离开本机发送缓冲时，冻结额可以当场退回。
+
+```cpp
+enum class SendFate : uint8_t { NotSent = 0, Unknown, Acked, Rejected };
+
+struct HoldRec {
+    uint64_t cl_ord{0};
+    int64_t frozen{0};
+    SendFate fate{SendFate::NotSent};
+};
+
+void on_write_fail(HoldRec& h, OpenQuota& q, bool left_host) {
+    if (!left_host) {
+        q.lots_left += h.frozen;
+        h.frozen = 0;
+        h.fate = SendFate::NotSent;
+        return;
+    }
+    h.fate = SendFate::Unknown;
+}
+
+void on_final(HoldRec& h, OpenQuota& q, bool rejected, int64_t filled) {
+    if (h.fate == SendFate::Unknown || h.fate == SendFate::Acked) {
+        int64_t back = rejected ? h.frozen : (h.frozen - filled);
+        if (back > 0) q.lots_left += back;
+        h.frozen = 0;
+        h.fate = rejected ? SendFate::Rejected : SendFate::Acked;
     }
 }
 ```
@@ -41447,6 +41871,34 @@ bool peek_then_take_racy(int32_t& free_lots, int32_t& filled) {
 }
 ```
 
+测试能发现缺陷，不能证明没有缺陷。单元测试覆盖正常输入、空值、边界和异常分支；属性测试用大量随机输入检查始终成立的规律，例如任意合法下标都不越界；变异测试故意改坏实现，若测试仍通过，说明用例没有真正约束行为。实现代码与测试用例不宜由同一套生成过程产出。二者若沿用同一种错误理解，缺陷会被测试一并放过。静态类型、编译告警和静态分析在合入前再拦一层。性质能够精确表述、出错代价较高的模块，再把不变量交给证明器或穷举状态机。证明成立只针对所建模型与写下的性质；并发、操作系统与网卡行为难以全部纳入模型，上线后仍由灰度发布、监控和回滚承担运行期防护。
+
+```cpp
+#include <cstdint>
+
+bool prop_no_overfill(int64_t leaves, int64_t fill) {
+    if (fill < 0 || fill > leaves) return true;
+    int64_t left = leaves - fill;
+    return left >= 0 && left <= leaves;
+}
+
+int64_t apply_fill_ok(int64_t leaves, int64_t fill) {
+    if (fill <= 0 || fill > leaves) return leaves;
+    return leaves - fill;
+}
+
+int64_t apply_fill_mutant(int64_t leaves, int64_t fill) {
+    return leaves - fill;
+}
+
+bool mutation_caught(int64_t leaves, int64_t fill) {
+    int64_t a = apply_fill_ok(leaves, fill);
+    int64_t b = apply_fill_mutant(leaves, fill);
+    if (fill > leaves) return a != b;
+    return a == b;
+}
+```
+
 
 ### 46. 期货目标仓一次只发一笔，今昨分开的交易所先平昨
 一份合约上可以挂多份策略。每份策略给出自己的目标手数，合约目标是这些手数相加。核心让这一合约上同时只有一笔未完结的单，用这一笔把实际多头和空头调成目标手数。买方向的价格用卖一，卖方向的价格用买一。今仓和昨仓分字段的交易所，平仓先发平昨。持仓只记一个数的交易所，一笔普通平仓覆盖该侧全部持仓。
@@ -42806,6 +43258,59 @@ bool over_limit(const JointSum& j, int64_t limit_bps) {
 
 int64_t step_prod(int64_t a, int64_t b, int64_t da, int64_t db, int64_t ab) {
   return ab + a * db + da * b + da * db;
+}
+```
+
+### 58. 分而治之：职责边界、协作契约与验证粒度
+
+复杂交易链路的难点通常不在单个函数，而在协议处理、风控判定、账户状态与时延约束相互耦合。按职责分解：接入、编解码、风控判定、账本、转发各自保持明确的输入与输出。子问题已足够简单、能够独立实现并独立验证时，停止继续拆分。业务规则本身的复杂性无法靠拆分消除，架构需要抑制的是重复实现、循环依赖、缺少归属的共享状态，以及多余的跨进程拷贝。
+
+模块边界划定之后，还要明确协作契约。接口契约规定调用方式与返回值。数据契约规定字段单位、精度和版本。状态契约规定状态由谁维护、何时对外可见。顺序契约规定事件是否有序，以及乱序到达时的处理规则。幂等契约规定重复请求是否允许产生第二次副作用。时间契约规定超时之后结果是否仍然有效。异常契约规定失败、重试与补偿路径。一致性契约规定哪些业务不变量必须始终成立。风控预占与报单发送若缺少这些约定，模块内部即使简化，复杂性也会转移到模块交界处。
+
+分解是否合理，可以用可测试性反向检查。预估持仓应能仅凭期初持仓、成交量和在途数量完成单测；编解码应能在不建立真实 TCP 连接的条件下验证。局部用例通过之后，仍需做集成验证：预占成功但发送失败、超时后的重试、成交与确认乱序，都属于交界问题。拆分过细时，接口数量、交接次数和运行时拷贝会重新抬高整体成本。低时延路径上，一次多余的跨核交接，其代价通常高于模块内部减少的少量代码。
+
+```cpp
+#include <cstdint>
+
+enum class Ctl : uint8_t { Iface = 1, Data, State, Order, Idem, Time, Fail, Inv };
+
+struct ContractBits {
+    uint8_t mask{0};
+};
+
+void need(ContractBits& c, Ctl k) { c.mask = uint8_t(c.mask | (1u << uint8_t(k))); }
+
+bool contracts_ready(const ContractBits& c) {
+    const uint8_t all = 0xFEu;
+    return (c.mask & all) == all;
+}
+
+struct RetryKey {
+    uint64_t acct{0};
+    uint64_t cl_ord{0};
+};
+
+struct SeenTab {
+    RetryKey k[64]{};
+    uint8_t used[64]{};
+};
+
+bool seen_or_mark(SeenTab& t, const RetryKey& r) {
+    uint32_t h = uint32_t(r.acct ^ r.cl_ord) & 63u;
+    for (int i = 0; i < 64; ++i) {
+        uint32_t s = (h + uint32_t(i)) & 63u;
+        if (!t.used[s]) {
+            t.k[s] = r;
+            t.used[s] = 1;
+            return false;
+        }
+        if (t.k[s].acct == r.acct && t.k[s].cl_ord == r.cl_ord) return true;
+    }
+    return true;
+}
+
+int64_t est_pos(int64_t open_pos, int64_t fill, int64_t pending) {
+    return open_pos + fill + pending;
 }
 ```
 
