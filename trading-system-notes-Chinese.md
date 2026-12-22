@@ -27232,6 +27232,107 @@ bool push_after_flush(CmdLog& log, const void* bytes, int n, bool (*push)(const 
 }
 ```
 
+**下单计算只接收命令、可见状态和定序元数据**
+
+命令表达交易意图：价格和数量由请求给出，资金是否冻结由计算判定，请求本身不能宣告余额已经扣减。可见状态包括可用余额、账户版本和已有订单号；同一条买单在两个余额下可以得到不同结果。定序器把日志序号、命令下标和逻辑时间随命令传入，计算过程不读取本机时钟。一次成功决策产生的事实按序组成事件批次，账户更新与订单创建必须一起出现。拒单不写成功事件，拒绝原因记入单独的审计记录。
+
+同一账户上的两笔冻结若都读到旧余额，即使日志严格有序，也可能两笔都通过。同一账户的写入串行执行，上一批落地后再读取状态。允许并发计算时，提交前核对账户前驱版本；版本已变化则重新取状态并计算。恢复路径按已提交事实改状态，不再做下单校验，也不再对外发送，避免重建时再次触发外部动作。余额查询投影可以落后于写侧，下一笔资金校验必须读取写侧权威余额。
+
+同一日志序号上若先有账户事件、后有订单事件，消费者读完第一条就把该序号标成完成，重启后可能看不到订单。状态与处理进度一起提交，或按实体版本允许重复应用。风控若依赖行情，计算输入还要带上当时的行情快照和规则版本。要求编码逐字节一致时，字段顺序、缺失值占位和编码版本一并固定。排查余额变化时，沿前驱版本找到新旧值，再按命令位置找到对应订单；要回答当时为何放行，还需留存原始命令和决策依据。
+
+```cpp
+#include <cstdint>
+#include <climits>
+
+struct PlaceIn {
+    uint64_t lsn{0};
+    uint32_t cmd_ix{0};
+    int64_t logic_us{0};
+    uint64_t acct{0};
+    uint64_t ord{0};
+    int64_t px{0};
+    int64_t qty{0};
+    uint8_t side{0};
+};
+
+struct GivenBal {
+    uint64_t acct{0};
+    int64_t free{0};
+    int64_t held{0};
+    uint64_t ver{0};
+    uint64_t seen_ord{0};
+};
+
+struct FactBin {
+    uint64_t lsn{0};
+    uint64_t entity{0};
+    uint64_t prev_ver{0};
+    uint8_t kind{0};
+    int64_t free_after{0};
+    int64_t held_after{0};
+};
+
+struct FactBatch {
+    FactBin ev[2]{};
+    uint8_t n{0};
+    int32_t reject{0};
+};
+
+FactBatch decide_place(const PlaceIn& c, const GivenBal& g) {
+    FactBatch b{};
+    if (c.ord == 0 || c.qty <= 0 || c.px <= 0) {
+        b.reject = 1;
+        return b;
+    }
+    if (g.seen_ord == c.ord) {
+        b.reject = 2;
+        return b;
+    }
+    if (c.px > 0 && c.qty > (INT64_MAX / c.px)) {
+        b.reject = 3;
+        return b;
+    }
+    int64_t need = c.px * c.qty;
+    if (c.side == 1 && g.free < need) {
+        b.reject = 4;
+        return b;
+    }
+    b.ev[0] = FactBin{c.lsn, c.acct, g.ver, 1, g.free - need, g.held + need};
+    b.ev[1] = FactBin{c.lsn, c.ord, 0, 2, c.px, c.qty};
+    b.n = 2;
+    return b;
+}
+
+bool ver_still(const GivenBal& now, uint64_t expect) {
+    return now.ver == expect;
+}
+
+bool apply_fact(GivenBal& g, const FactBin& e) {
+    if (e.kind == 1) {
+        if (g.ver != e.prev_ver) return false;
+        g.free = e.free_after;
+        g.held = e.held_after;
+        ++g.ver;
+        return true;
+    }
+    if (e.kind == 2) {
+        g.seen_ord = e.entity;
+        return true;
+    }
+    return false;
+}
+
+bool commit_batch(GivenBal& g, const FactBatch& b, uint64_t expect_ver) {
+    if (b.reject != 0 || b.n != 2) return false;
+    if (!ver_still(g, expect_ver)) return false;
+    GivenBal next = g;
+    if (!apply_fact(next, b.ev[0])) return false;
+    if (!apply_fact(next, b.ev[1])) return false;
+    g = next;
+    return true;
+}
+```
+
 ### 2. 订单簿设计**方案1：向量订单簿 (Vector-based LOB)**
 
 **核心**:
@@ -37082,6 +37183,86 @@ int main() {
 }
 ```
 
+**命令视图按偏移读字段，事件直接写入输出区**
+
+接入侧已把价格和数量收成内部整数时，计算路径不必再构造一份拥有字段的命令对象。包装器先核对 schema 版本和固定块长度，再按已知偏移读取订单号、价格、数量和方向。订单号为零时，读完该字段即可拒绝，不必先填满命令结构。反复使用的字段读一次后保存在局部变量。事件编码直接写入调用方提供的输出区，并返回每条消息在输出区中的起止。整批写完且容量足够之后，调用方提交。输出区长度不足时，在写入前返回失败。WAL、余额投影和同协议下游共用这一份编码正文，各自维护记录头、读取位置或网络帧头。对外脱敏或转成文本时，另行生成允许公开的内容。schema 升级时保留旧日志样本和对应解码路径，避免按新布局重新解释历史字段。外部协议频繁变化时，适配器先转换成稳定的内部单位，资金规则不跟随外部字段改动。
+
+```cpp
+#include <cstdint>
+#include <cstring>
+
+struct WireHead {
+    uint16_t block{0};
+    uint16_t ver{0};
+    uint16_t schema{0};
+    uint16_t pad{0};
+};
+
+struct CmdView {
+    const uint8_t* p{nullptr};
+    int n{0};
+};
+
+uint64_t load_u64(const uint8_t* p) {
+    uint64_t v = 0;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+
+void store_u64(uint8_t* p, uint64_t v) { std::memcpy(p, &v, 8); }
+void store_i64(uint8_t* p, int64_t v) { std::memcpy(p, &v, 8); }
+
+bool wrap_cmd(CmdView& v, const uint8_t* buf, int n, uint16_t want_ver) {
+    if (n < 8 + 25) return false;
+    WireHead h{};
+    std::memcpy(&h, buf, 8);
+    if (h.ver != want_ver || h.block != 25) return false;
+    v.p = buf;
+    v.n = n;
+    return true;
+}
+
+uint64_t cmd_ord(const CmdView& v) { return load_u64(v.p + 8); }
+int64_t cmd_px(const CmdView& v) { return static_cast<int64_t>(load_u64(v.p + 16)); }
+int64_t cmd_qty(const CmdView& v) { return static_cast<int64_t>(load_u64(v.p + 24)); }
+uint8_t cmd_side(const CmdView& v) { return v.p[32]; }
+
+struct EvSpan {
+    int off{0};
+    int len{0};
+};
+
+bool encode_acct(uint8_t* out, int cap, int off, uint64_t acct,
+                 int64_t free_n, int64_t held_n, EvSpan& sp) {
+    const int need = 8 + 24;
+    if (off + need > cap) return false;
+    WireHead h{24, 1, 7, 0};
+    std::memcpy(out + off, &h, 8);
+    store_u64(out + off + 8, acct);
+    store_i64(out + off + 16, free_n);
+    store_i64(out + off + 24, held_n);
+    sp.off = off;
+    sp.len = need;
+    return true;
+}
+
+bool encode_ord(uint8_t* out, int cap, int off, uint64_t ord,
+                int64_t px, int64_t qty, uint8_t side, EvSpan& sp) {
+    const int need = 8 + 25;
+    if (off + need > cap) return false;
+    WireHead h{25, 1, 8, 0};
+    std::memcpy(out + off, &h, 8);
+    store_u64(out + off + 8, ord);
+    store_i64(out + off + 16, px);
+    store_i64(out + off + 24, qty);
+    out[off + 32] = side;
+    sp.off = off;
+    sp.len = need;
+    return true;
+}
+```
+
+迁移时先保留中间对象路径的编码结果，与直接写入输出区的结果逐字节比较，再按视图核对余额、订单字段和前驱版本。容量不足、半批恢复和重复消费单独补测，避免优化改变提交语义。若主要耗时来自刷盘，而中间缓冲已经能稳定复用，停在借用命令视图、事件仍经中间对象编码这一阶段，也是合理选择。
 
 ### 16. 自适应负载丢弃器（CoDEL）
 单线程低延迟链路中，策略一旦落后行情，继续处理队列里的过时包只会白白占 CPU、把延迟堆得更糟。借鉴网络 AQM 的 **CoDEL（Controlled Delay）**：用包的**驻留时间**（出队时刻 − 入队时刻）判断拥堵；当驻留持续超过目标阈值，并越过观测窗口后进入丢弃模式，主动丢掉过期数据以排空积压，保护核心交易路径的延迟稳定性。与限流器“限制发送速率”互补——这里是**按陈旧度做主动过载保护**。
@@ -43113,6 +43294,32 @@ bool run_once(InKind kind, const CmdIn& c, const SnapIn& s, DeltaOut& out) {
   out = decide(c, s);
   return out.ok == 1;
 }
+```
+
+事件先写入调用方独占的输出区。第一条编码完成时，外部仍看不到这次决定。第二条编码失败或容量不足时，丢弃本次输出即可，不必撤销已经对外发布的余额。整批写入成功后再落盘、再发布。WAL 可以把编码后的正文当作记录内容；余额投影按视图读取新值，不必再从领域对象编码一次。慢消费者长时间占用输出槽时，后续请求会在缓冲池入口等待。测量尾延迟时同时记录排队时间、池耗尽次数和刷盘时间，核对高分位尖峰是否与这些事件重合。单次编码变快，并不保证最慢的那批请求一起变快。
+
+```cpp
+#include <cstdint>
+
+struct OutBuf {
+    uint8_t* p{nullptr};
+    int cap{0};
+    int used{0};
+};
+
+bool encode_pair(OutBuf& o, const uint8_t* a, int na, const uint8_t* b, int nb) {
+    if (na + nb > o.cap) return false;
+    for (int i = 0; i < na; ++i) o.p[i] = a[i];
+    for (int i = 0; i < nb; ++i) o.p[na + i] = b[i];
+    o.used = na + nb;
+    return true;
+}
+
+bool publish_after_full(const OutBuf& o, int expect) {
+    return o.used == expect && expect > 0;
+}
+
+void drop_partial(OutBuf& o) { o.used = 0; }
 ```
 
 ### 56. 成交把撮合和结算拆到不同分片

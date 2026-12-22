@@ -27244,6 +27244,107 @@ bool push_after_flush(CmdLog& log, const void* bytes, int n, bool (*push)(const 
 }
 ```
 
+**Place-order math takes only the command, the visible state, and the sequence metadata**
+
+A command states trading intent. The request supplies price and size; the calculation decides whether funds freeze. The request itself cannot declare that the balance has already moved. Visible state includes free cash, the account version, and any existing order id. The same buy can produce different answers under two balances. The sequencer passes the log sequence, the command index, and logical time with the command, and the calculation does not read the local clock. Facts from one successful decision form an event batch in order; the account update and the order create must appear together. A reject writes no success event. The reject reason goes to a separate audit record.
+
+If two freezes on one account both read a stale balance, both can pass even when the log is strictly ordered. Writes for one account run serially, and the next command reads state only after the previous batch has landed. When calculation may run concurrently, check the account predecessor version before commit; if the version moved, reload state and compute again. Recovery applies committed facts, skips place-order checks, and does not send outward, so rebuild does not fire external actions again. A balance query projection may lag the writer. The next funds check must read the writer’s authoritative balance.
+
+If one log sequence carries an account event and then an order event, a consumer that marks the sequence done after the first event may never see the order after restart. Commit state and progress together, or allow re-apply keyed by entity version. When risk depends on quotes, the inputs also carry the quote snapshot and the rule version used at decision time. Byte-identical encoding further fixes field order, missing-value placeholders, and the codec version. To explain a balance change, walk the predecessor version to the old and new amounts, then find the order at the same command position. Answering why the order was allowed also needs the original command and the decision basis.
+
+```cpp
+#include <cstdint>
+#include <climits>
+
+struct PlaceIn {
+    uint64_t lsn{0};
+    uint32_t cmd_ix{0};
+    int64_t logic_us{0};
+    uint64_t acct{0};
+    uint64_t ord{0};
+    int64_t px{0};
+    int64_t qty{0};
+    uint8_t side{0};
+};
+
+struct GivenBal {
+    uint64_t acct{0};
+    int64_t free{0};
+    int64_t held{0};
+    uint64_t ver{0};
+    uint64_t seen_ord{0};
+};
+
+struct FactBin {
+    uint64_t lsn{0};
+    uint64_t entity{0};
+    uint64_t prev_ver{0};
+    uint8_t kind{0};
+    int64_t free_after{0};
+    int64_t held_after{0};
+};
+
+struct FactBatch {
+    FactBin ev[2]{};
+    uint8_t n{0};
+    int32_t reject{0};
+};
+
+FactBatch decide_place(const PlaceIn& c, const GivenBal& g) {
+    FactBatch b{};
+    if (c.ord == 0 || c.qty <= 0 || c.px <= 0) {
+        b.reject = 1;
+        return b;
+    }
+    if (g.seen_ord == c.ord) {
+        b.reject = 2;
+        return b;
+    }
+    if (c.px > 0 && c.qty > (INT64_MAX / c.px)) {
+        b.reject = 3;
+        return b;
+    }
+    int64_t need = c.px * c.qty;
+    if (c.side == 1 && g.free < need) {
+        b.reject = 4;
+        return b;
+    }
+    b.ev[0] = FactBin{c.lsn, c.acct, g.ver, 1, g.free - need, g.held + need};
+    b.ev[1] = FactBin{c.lsn, c.ord, 0, 2, c.px, c.qty};
+    b.n = 2;
+    return b;
+}
+
+bool ver_still(const GivenBal& now, uint64_t expect) {
+    return now.ver == expect;
+}
+
+bool apply_fact(GivenBal& g, const FactBin& e) {
+    if (e.kind == 1) {
+        if (g.ver != e.prev_ver) return false;
+        g.free = e.free_after;
+        g.held = e.held_after;
+        ++g.ver;
+        return true;
+    }
+    if (e.kind == 2) {
+        g.seen_ord = e.entity;
+        return true;
+    }
+    return false;
+}
+
+bool commit_batch(GivenBal& g, const FactBatch& b, uint64_t expect_ver) {
+    if (b.reject != 0 || b.n != 2) return false;
+    if (!ver_still(g, expect_ver)) return false;
+    GivenBal next = g;
+    if (!apply_fact(next, b.ev[0])) return false;
+    if (!apply_fact(next, b.ev[1])) return false;
+    g = next;
+    return true;
+}
+```
+
 ### 2. Order book design**Option 1: Vector-based LOB**
 
 **core**:
@@ -37096,6 +37197,86 @@ int main() {
 }
 ```
 
+**The command view reads fields by offset, and events encode straight into the output buffer**
+
+When ingress has already reduced price and size to internal integers, the calculation path need not build a command object that owns the fields. The wrapper first checks the schema version and the fixed block length, then reads order id, price, size, and side at known offsets. A zero order id can be rejected as soon as that field is read, without filling a command struct. A field used more than once is read once into a local. Event encoding writes into the caller-supplied output buffer and returns the start and length of each message. The caller commits after the whole batch is written and capacity is enough. A short output buffer fails before any write. The WAL, the balance projection, and downstream consumers of the same protocol share that encoded body and keep their own record header, read cursor, or network frame header. Public or redacted output is generated separately. A schema upgrade keeps old log samples and the matching decode path, so historical fields are not reinterpreted under the new layout. When the external protocol changes often, the adapter first converts into stable internal units, and the funds rules do not follow every external field change.
+
+```cpp
+#include <cstdint>
+#include <cstring>
+
+struct WireHead {
+    uint16_t block{0};
+    uint16_t ver{0};
+    uint16_t schema{0};
+    uint16_t pad{0};
+};
+
+struct CmdView {
+    const uint8_t* p{nullptr};
+    int n{0};
+};
+
+uint64_t load_u64(const uint8_t* p) {
+    uint64_t v = 0;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+
+void store_u64(uint8_t* p, uint64_t v) { std::memcpy(p, &v, 8); }
+void store_i64(uint8_t* p, int64_t v) { std::memcpy(p, &v, 8); }
+
+bool wrap_cmd(CmdView& v, const uint8_t* buf, int n, uint16_t want_ver) {
+    if (n < 8 + 25) return false;
+    WireHead h{};
+    std::memcpy(&h, buf, 8);
+    if (h.ver != want_ver || h.block != 25) return false;
+    v.p = buf;
+    v.n = n;
+    return true;
+}
+
+uint64_t cmd_ord(const CmdView& v) { return load_u64(v.p + 8); }
+int64_t cmd_px(const CmdView& v) { return static_cast<int64_t>(load_u64(v.p + 16)); }
+int64_t cmd_qty(const CmdView& v) { return static_cast<int64_t>(load_u64(v.p + 24)); }
+uint8_t cmd_side(const CmdView& v) { return v.p[32]; }
+
+struct EvSpan {
+    int off{0};
+    int len{0};
+};
+
+bool encode_acct(uint8_t* out, int cap, int off, uint64_t acct,
+                 int64_t free_n, int64_t held_n, EvSpan& sp) {
+    const int need = 8 + 24;
+    if (off + need > cap) return false;
+    WireHead h{24, 1, 7, 0};
+    std::memcpy(out + off, &h, 8);
+    store_u64(out + off + 8, acct);
+    store_i64(out + off + 16, free_n);
+    store_i64(out + off + 24, held_n);
+    sp.off = off;
+    sp.len = need;
+    return true;
+}
+
+bool encode_ord(uint8_t* out, int cap, int off, uint64_t ord,
+                int64_t px, int64_t qty, uint8_t side, EvSpan& sp) {
+    const int need = 8 + 25;
+    if (off + need > cap) return false;
+    WireHead h{25, 1, 8, 0};
+    std::memcpy(out + off, &h, 8);
+    store_u64(out + off + 8, ord);
+    store_i64(out + off + 16, px);
+    store_i64(out + off + 24, qty);
+    out[off + 32] = side;
+    sp.off = off;
+    sp.len = need;
+    return true;
+}
+```
+
+On migration, keep the encoded bytes from the intermediate-object path, compare them byte for byte with the direct-to-output result, then check balances, order fields, and predecessor versions through the view. Capacity shortfalls, half-batch recovery, and duplicate consume are tested on their own so the optimization does not change commit semantics. If most of the time sits in the disk flush, and the intermediate buffer already reuses cleanly, stopping at a borrowed command view with events still encoded through an intermediate object is a sound choice.
 
 ### 16. Adaptive load shedder (CoDEL)
 On a single-threaded low-latency path, once the strategy lags the market, continuing to process stale queued packets only burns CPU and deepens delay. Borrow **CoDEL (Controlled Delay)** from network AQM: use packet **sojourn time** (dequeue − enqueue) as the congestion signal. When sojourn stays above a target past an observation interval, enter drop mode and discard expired packets to drain backlog and keep the core trading path stable. Complements a rate limiter (which caps send rate)—this is **staleness-based active overload protection**.
@@ -43121,6 +43302,32 @@ bool run_once(InKind kind, const CmdIn& c, const SnapIn& s, DeltaOut& out) {
   out = decide(c, s);
   return out.ok == 1;
 }
+```
+
+Events are written first into an output buffer owned by the caller. After the first message is encoded, the outside world still cannot see the decision. If the second encode fails or capacity is short, drop this output; there is no published balance to roll back. Persist and publish only after the whole batch is written. The WAL can store the encoded body as the record payload. A balance projection reads the new values through a view and does not encode again from the domain object. When a slow consumer holds an output slot for a long time, later requests wait at the buffer-pool entrance. Tail-latency measurement records queue time, pool exhaustion counts, and flush time together, and checks whether high-percentile spikes line up with those events. A faster single encode does not by itself shorten the slowest requests.
+
+```cpp
+#include <cstdint>
+
+struct OutBuf {
+    uint8_t* p{nullptr};
+    int cap{0};
+    int used{0};
+};
+
+bool encode_pair(OutBuf& o, const uint8_t* a, int na, const uint8_t* b, int nb) {
+    if (na + nb > o.cap) return false;
+    for (int i = 0; i < na; ++i) o.p[i] = a[i];
+    for (int i = 0; i < nb; ++i) o.p[na + i] = b[i];
+    o.used = na + nb;
+    return true;
+}
+
+bool publish_after_full(const OutBuf& o, int expect) {
+    return o.used == expect && expect > 0;
+}
+
+void drop_partial(OutBuf& o) { o.used = 0; }
 ```
 
 ### 56. A trade lets matching and settlement sit on different shards
