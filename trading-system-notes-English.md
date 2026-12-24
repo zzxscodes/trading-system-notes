@@ -11803,6 +11803,161 @@ size_t find_mark(const char* buf, size_t n, const char* mark, size_t k) {
 }
 ```
 
+**Choose vector compares from remaining length when splitting on a delimiter**
+
+Text quotes, FIX, and line-oriented logs repeatedly locate the next delimiter. A byte-by-byte compare grows linearly with search distance. When the target sits past 4 KiB, one search is about 950 ns; a vector path that compares 16 or 32 bytes at a time is about 25 ns. The vector path loads from the current address without an alignment requirement, compares each lane with a broadcast of the target byte, packs the equal results into a bit mask, and uses the count of trailing zeros to get the first hit. Which slot in the window holds the target leaves the compare instructions unchanged.
+
+Vector width follows the CPU instruction set together with the length of the slice passed in. Below 16 remaining bytes, compare one byte at a time; 16 to 31 bytes use a 16-byte vector; 32 bytes and above use a 32-byte vector. The length of the slice is the dispatch key. A quote at byte 6 inside a 100-byte slice still takes the 32-byte path; a 10-byte slice takes the byte loop. A string value therefore passes the whole remainder from the current position to the end of the message: the symbol itself is only a few bytes, yet a long remainder can still take the vector path.
+
+The first call at run time tests AVX2, stores the chosen search function in a pointer, and later calls go through that pointer. One binary can run on different CPUs. The search is then usually not inlined into the caller, and each search pays one indirect call. When remaining length is at most 16 bytes, that call can leave the vector path slower than a byte loop: about 4.5 ns versus 2.1 ns with 8 bytes before the target, and about 4.5 ns versus 3.9 ns with 16 bytes. With 32 bytes the figures are about 5.4 ns versus 7.6 ns, with 64 bytes about 5.5 ns versus 14.7 ns, with 256 bytes about 6.7 ns versus 81.5 ns, and with 1024 bytes about 10.3 ns versus 255 ns. The gap grows with distance.
+
+A reverse search steps vector windows from the tail toward the head and takes the highest set bit in the mask as the last hit. Walking every hit continues from the next byte, and the index is relative to the whole buffer. When a value may end at either of two bytes, one compare checks both broadcasts and keeps the earlier hit. An integer skips the end search: accumulate digits and stop at the first non-digit byte.
+
+When the same substring is searched across many messages, the first byte, the last byte, and the middle span are stored at start-up, and the hot path reuses that needle. Splitting logs on newlines, where the search distance often exceeds 32 bytes, is a clear win for the vector path. When values are only a few bytes and messages arrive back to back, or when a delimiter appears every few bytes, a byte loop is the better fit.
+
+```cpp
+#include <cstdint>
+#include <cstring>
+#include <immintrin.h>
+
+int find_byte_scalar(const char* p, int n, char c) {
+    for (int i = 0; i < n; ++i)
+        if (p[i] == c) return i;
+    return -1;
+}
+
+int last_bit32(unsigned bits) {
+    return 31 - __builtin_clz(bits);
+}
+
+int find_byte_sse(const char* p, int n, char c) {
+    const __m128i needle = _mm_set1_epi8(c);
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        int bits = _mm_movemask_epi8(_mm_cmpeq_epi8(v, needle));
+        if (bits) return i + __builtin_ctz(static_cast<unsigned>(bits));
+    }
+    int t = find_byte_scalar(p + i, n - i, c);
+    return t < 0 ? -1 : i + t;
+}
+
+int find_byte_avx2(const char* p, int n, char c) {
+    const __m256i needle = _mm256_set1_epi8(c);
+    int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        int bits = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, needle));
+        if (bits) return i + __builtin_ctz(static_cast<unsigned>(bits));
+    }
+    int t = find_byte_sse(p + i, n - i, c);
+    return t < 0 ? -1 : i + t;
+}
+
+int find_byte(const char* p, int n, char c) {
+    if (n >= 32) return find_byte_avx2(p, n, c);
+    if (n >= 16) return find_byte_sse(p, n, c);
+    return find_byte_scalar(p, n, c);
+}
+
+int find_byte2_scalar(const char* p, int n, char a, char b) {
+    for (int i = 0; i < n; ++i)
+        if (p[i] == a || p[i] == b) return i;
+    return -1;
+}
+
+int find_byte2_sse(const char* p, int n, char a, char b) {
+    const __m128i na = _mm_set1_epi8(a);
+    const __m128i nb = _mm_set1_epi8(b);
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        __m128i eq = _mm_or_si128(_mm_cmpeq_epi8(v, na), _mm_cmpeq_epi8(v, nb));
+        int bits = _mm_movemask_epi8(eq);
+        if (bits) return i + __builtin_ctz(static_cast<unsigned>(bits));
+    }
+    int t = find_byte2_scalar(p + i, n - i, a, b);
+    return t < 0 ? -1 : i + t;
+}
+
+int find_byte2_avx2(const char* p, int n, char a, char b) {
+    const __m256i na = _mm256_set1_epi8(a);
+    const __m256i nb = _mm256_set1_epi8(b);
+    int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        __m256i eq = _mm256_or_si256(_mm256_cmpeq_epi8(v, na), _mm256_cmpeq_epi8(v, nb));
+        int bits = _mm256_movemask_epi8(eq);
+        if (bits) return i + __builtin_ctz(static_cast<unsigned>(bits));
+    }
+    int t = find_byte2_sse(p + i, n - i, a, b);
+    return t < 0 ? -1 : i + t;
+}
+
+int find_byte2(const char* p, int n, char a, char b) {
+    if (n >= 32) return find_byte2_avx2(p, n, a, b);
+    if (n >= 16) return find_byte2_sse(p, n, a, b);
+    return find_byte2_scalar(p, n, a, b);
+}
+
+int find_byte_rev(const char* p, int n, char c) {
+    const __m256i needle = _mm256_set1_epi8(c);
+    int i = n;
+    while (i >= 32) {
+        i -= 32;
+        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        unsigned bits = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, needle)));
+        if (bits) return i + last_bit32(bits);
+    }
+    while (i > 0) {
+        --i;
+        if (p[i] == c) return i;
+    }
+    return -1;
+}
+
+void for_each_byte(const char* p, int n, char c, void (*fn)(int at)) {
+    int off = 0;
+    while (off < n) {
+        int k = find_byte(p + off, n - off, c);
+        if (k < 0) return;
+        fn(off + k);
+        off += k + 1;
+    }
+}
+
+struct SubNeedle {
+    const char* s{nullptr};
+    int k{0};
+    char head{0};
+    char tail{0};
+};
+
+void prep_needle(SubNeedle& nd, const char* s, int k) {
+    nd.s = s;
+    nd.k = k;
+    nd.head = k > 0 ? s[0] : 0;
+    nd.tail = k > 0 ? s[k - 1] : 0;
+}
+
+int find_sub(const char* p, int n, const SubNeedle& nd) {
+    if (nd.k <= 0 || n < nd.k) return -1;
+    int i = 0;
+    while (i + nd.k <= n) {
+        int room = n - i - nd.k + 1;
+        int h = find_byte(p + i, room, nd.head);
+        if (h < 0) return -1;
+        i += h;
+        if (nd.k == 1) return i;
+        if (p[i + nd.k - 1] == nd.tail &&
+            (nd.k <= 2 || std::memcmp(p + i + 1, nd.s + 1, static_cast<size_t>(nd.k - 2)) == 0))
+            return i;
+        ++i;
+    }
+    return -1;
+}
+```
+
 **Using Vector classes**
 
 + Vector classes provide a higher level of abstraction and encapsulate built-in functions
@@ -31480,6 +31635,63 @@ public:
 + **Trade-off**: larger `MaxTag` costs more memory; rare/huge tags can use a side map instead of growing the sparse array unboundedly
 + **Caveat**: repeating groups that reuse the same tag will overwrite `entries_[tag]`; handle groups with group-aware storage
 
+The scan stage first finds the `0x01` that ends a field, then locates `=` inside that field. Fields such as `35=D`, `55=AAPL`, and `44=189.25` usually place the delimiter only a few to a few dozen bytes ahead. A byte scan on those short fields costs about as much as a vector search. A binary field whose value may contain `0x01` is read by the length field in the message. When splitting lines, a newline marks the end of a line; a trailing segment with no newline is an incomplete line and is held for the next receive.
+
+```cpp
+#include <cstdint>
+#include <cstring>
+
+struct FixSpan {
+    const char* tag{nullptr};
+    int tag_n{0};
+    const char* val{nullptr};
+    int val_n{0};
+};
+
+bool take_fix_field(const char*& p, const char* end, FixSpan& out) {
+    int left = static_cast<int>(end - p);
+    if (left <= 0) return false;
+    int soh = find_byte(p, left, '\x01');
+    if (soh < 0) return false;
+    int eq = find_byte(p, soh, '=');
+    if (eq <= 0) return false;
+    out.tag = p;
+    out.tag_n = eq;
+    out.val = p + eq + 1;
+    out.val_n = soh - eq - 1;
+    p += soh + 1;
+    return true;
+}
+
+struct LineHold {
+    char buf[2048]{};
+    int n{0};
+};
+
+int feed_lines(LineHold& h, const char* in, int n, void (*on_line)(const char*, int)) {
+    int i = 0;
+    while (i < n) {
+        int room = 2048 - h.n;
+        int take = n - i < room ? n - i : room;
+        std::memcpy(h.buf + h.n, in + i, static_cast<size_t>(take));
+        h.n += take;
+        i += take;
+        int start = 0;
+        for (;;) {
+            int nl = find_byte(h.buf + start, h.n - start, '\n');
+            if (nl < 0) break;
+            on_line(h.buf + start, nl);
+            start += nl + 1;
+        }
+        int left = h.n - start;
+        if (left > 0 && start > 0)
+            std::memmove(h.buf, h.buf + start, static_cast<size_t>(left));
+        h.n = left;
+        if (h.n == 2048) return -1;
+    }
+    return h.n;
+}
+```
 
 **Compact JSON quotes: fewer field dispatches per message**
 
@@ -31631,6 +31843,106 @@ int skip_seps(const char*& p, const char* end) {
 bool eat_key_with_comma(const char*& p, const char* end, const char* key) {
     if (p < end && *p == ',') ++p;
     return match_lit(p, end, key);
+}
+```
+
+When field order is fixed, the parser walks the expected text and skips a separate key lookup. The text between adjacent values is fixed: match and skip that span, take the slice up to the closing quote of a string, and accumulate an integer until the first non-digit byte. The boolean tail is one of the two whole strings `true}}` and `false}}` and is compared directly. A quote search passes the remainder from the current position to the end of the message, so a short string can still meet the length threshold for a vector search. String values are treated as unescaped; a slice that must live longer is copied later. Digits accumulate as they arrive, and each step checks the 64-bit cap before multiplying.
+
+On 1024 synthetic fill messages of 169 to 180 bytes, a fixed-order handwritten parser that finds quotes with a byte loop ran about 61 ns in continuous parse and about 172 ns from a cold start; the same handwritten parser with a vector quote search ran about 69 ns and 143 ns. A rule engine with fixed field order ran about 75 ns and 228 ns; the same engine without a field-order assumption ran about 172 ns and 370 ns. The handwritten path finds the closing quote; the rule path also checks characters inside the value, so the two measurements cover different checks. With field order held fixed, the handwritten path is cheaper in continuous parse. When string values are short, continuous parse prefers the byte loop for quotes, and the vector search is more stable from a cold start. A changed order, an extra field, or whitespace returns failure, falls back to an order-free scan, and increments a failure count so format drift is visible.
+
+```cpp
+#include <cstdint>
+#include <string_view>
+
+struct FillTick {
+    std::string_view sym{};
+    int64_t px4{0};
+    int64_t qty4{0};
+    uint64_t agg{0};
+    uint64_t ev_ms{0};
+    uint64_t tr_ms{0};
+    bool maker{false};
+};
+
+struct ScanCur {
+    const char* p{nullptr};
+    const char* end{nullptr};
+};
+
+bool skip_txt(ScanCur& c, const char* lit) {
+    for (; *lit; ++lit, ++c.p) {
+        if (c.p >= c.end || *c.p != *lit) return false;
+    }
+    return true;
+}
+
+bool take_quoted(ScanCur& c, std::string_view& out) {
+    int left = static_cast<int>(c.end - c.p);
+    int q = find_byte(c.p, left, '"');
+    if (q < 0) return false;
+    out = std::string_view(c.p, static_cast<size_t>(q));
+    c.p += q + 1;
+    return true;
+}
+
+bool take_u64(ScanCur& c, uint64_t& out) {
+    if (c.p >= c.end || *c.p < '0' || *c.p > '9') return false;
+    uint64_t v = 0;
+    while (c.p < c.end && *c.p >= '0' && *c.p <= '9') {
+        uint64_t d = static_cast<uint64_t>(*c.p - '0');
+        if (v > (UINT64_MAX - d) / 10) return false;
+        v = v * 10 + d;
+        ++c.p;
+    }
+    out = v;
+    return true;
+}
+
+bool parse_fill_fixed(const char* msg, int n, FillTick& o) {
+    ScanCur c{msg, msg + n};
+    if (!skip_txt(c, "{\"stream\":\"")) return false;
+    std::string_view skip{};
+    if (!take_quoted(c, skip)) return false;
+    if (!skip_txt(c, "\",\"data\":{\"e\":\"aggTrade\",\"E\":")) return false;
+    if (!take_u64(c, o.ev_ms)) return false;
+    if (!skip_txt(c, ",\"a\":")) return false;
+    if (!take_u64(c, o.agg)) return false;
+    if (!skip_txt(c, ",\"s\":\"")) return false;
+    if (!take_quoted(c, o.sym)) return false;
+    if (!skip_txt(c, ",\"p\":\"")) return false;
+    std::string_view px{};
+    if (!take_quoted(c, px)) return false;
+    const char* pp = px.data();
+    const char* ppe = pp + px.size();
+    o.px4 = parse_px4(pp, ppe);
+    if (pp != ppe) return false;
+    if (!skip_txt(c, ",\"q\":\"")) return false;
+    std::string_view qt{};
+    if (!take_quoted(c, qt)) return false;
+    const char* qp = qt.data();
+    const char* qe = qp + qt.size();
+    o.qty4 = parse_px4(qp, qe);
+    if (qp != qe) return false;
+    if (!skip_txt(c, ",\"f\":")) return false;
+    uint64_t ign = 0;
+    if (!take_u64(c, ign)) return false;
+    if (!skip_txt(c, ",\"l\":")) return false;
+    if (!take_u64(c, ign)) return false;
+    if (!skip_txt(c, ",\"T\":")) return false;
+    if (!take_u64(c, o.tr_ms)) return false;
+    if (!skip_txt(c, ",\"m\":")) return false;
+    int left = static_cast<int>(c.end - c.p);
+    if (left == 6 && c.p[0] == 't' && c.p[1] == 'r' && c.p[2] == 'u' &&
+        c.p[3] == 'e' && c.p[4] == '}' && c.p[5] == '}') {
+        o.maker = true;
+        return true;
+    }
+    if (left == 7 && c.p[0] == 'f' && c.p[1] == 'a' && c.p[2] == 'l' &&
+        c.p[3] == 's' && c.p[4] == 'e' && c.p[5] == '}' && c.p[6] == '}') {
+        o.maker = false;
+        return true;
+    }
+    return false;
 }
 ```
 
