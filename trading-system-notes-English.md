@@ -11809,11 +11809,11 @@ Text quotes, FIX, and line-oriented logs repeatedly locate the next delimiter. A
 
 Vector width follows the CPU instruction set together with the length of the slice passed in. Below 16 remaining bytes, compare one byte at a time; 16 to 31 bytes use a 16-byte vector; 32 bytes and above use a 32-byte vector. The length of the slice is the dispatch key. A quote at byte 6 inside a 100-byte slice still takes the 32-byte path; a 10-byte slice takes the byte loop. A string value therefore passes the whole remainder from the current position to the end of the message: the symbol itself is only a few bytes, yet a long remainder can still take the vector path.
 
-The first call at run time tests AVX2, stores the chosen search function in a pointer, and later calls go through that pointer. One binary can run on different CPUs. The search is then usually not inlined into the caller, and each search pays one indirect call. When remaining length is at most 16 bytes, that call can leave the vector path slower than a byte loop: about 4.5 ns versus 2.1 ns with 8 bytes before the target, and about 4.5 ns versus 3.9 ns with 16 bytes. With 32 bytes the figures are about 5.4 ns versus 7.6 ns, with 64 bytes about 5.5 ns versus 14.7 ns, with 256 bytes about 6.7 ns versus 81.5 ns, and with 1024 bytes about 10.3 ns versus 255 ns. The gap grows with distance.
+The first call at run time tests AVX2, stores the chosen search function in a pointer, and later calls go through that pointer. One binary can run on different CPUs. The search is then usually not inlined into the caller, and each search pays one indirect call. When remaining length is at most 16 bytes, the indirect call leaves the vector search slower than a byte loop: about 4.5 ns versus 2.1 ns with 8 bytes before the target, and about 4.5 ns versus 3.9 ns with 16 bytes. With 32 bytes the figures are about 5.4 ns versus 7.6 ns, with 64 bytes about 5.5 ns versus 14.7 ns, with 256 bytes about 6.7 ns versus 81.5 ns, and with 1024 bytes about 10.3 ns versus 255 ns. The gap grows with distance.
 
 A reverse search steps vector windows from the tail toward the head and takes the highest set bit in the mask as the last hit. Walking every hit continues from the next byte, and the index is relative to the whole buffer. When a value may end at either of two bytes, one compare checks both broadcasts and keeps the earlier hit. An integer skips the end search: accumulate digits and stop at the first non-digit byte.
 
-When the same substring is searched across many messages, the first byte, the last byte, and the middle span are stored at start-up, and the hot path reuses that needle. Splitting logs on newlines, where the search distance often exceeds 32 bytes, is a clear win for the vector path. When values are only a few bytes and messages arrive back to back, or when a delimiter appears every few bytes, a byte loop is the better fit.
+When the same substring is searched across many messages, the first byte, the last byte, and the middle span are stored at start-up, and the hot path reuses that prepared search string. Splitting logs on newlines, where the search distance often exceeds 32 bytes, is a clear win for the vector path. When values are only a few bytes and messages arrive back to back, or when a delimiter appears every few bytes, a byte loop is the better fit.
 
 ```cpp
 #include <cstdint>
@@ -31848,7 +31848,7 @@ bool eat_key_with_comma(const char*& p, const char* end, const char* key) {
 
 When field order is fixed, the parser walks the expected text and skips a separate key lookup. The text between adjacent values is fixed: match and skip that span, take the slice up to the closing quote of a string, and accumulate an integer until the first non-digit byte. The boolean tail is one of the two whole strings `true}}` and `false}}` and is compared directly. A quote search passes the remainder from the current position to the end of the message, so a short string can still meet the length threshold for a vector search. String values are treated as unescaped; a slice that must live longer is copied later. Digits accumulate as they arrive, and each step checks the 64-bit cap before multiplying.
 
-On 1024 synthetic fill messages of 169 to 180 bytes, a fixed-order handwritten parser that finds quotes with a byte loop ran about 61 ns in continuous parse and about 172 ns from a cold start; the same handwritten parser with a vector quote search ran about 69 ns and 143 ns. A rule engine with fixed field order ran about 75 ns and 228 ns; the same engine without a field-order assumption ran about 172 ns and 370 ns. The handwritten path finds the closing quote; the rule path also checks characters inside the value, so the two measurements cover different checks. With field order held fixed, the handwritten path is cheaper in continuous parse. When string values are short, continuous parse prefers the byte loop for quotes, and the vector search is more stable from a cold start. A changed order, an extra field, or whitespace returns failure, falls back to an order-free scan, and increments a failure count so format drift is visible.
+On 1024 synthetic fill messages of 169 to 180 bytes, a fixed-order handwritten parser that finds quotes with a byte loop ran about 61 ns in continuous parse and about 172 ns from a cold start; the same handwritten parser with a vector quote search ran about 69 ns and 143 ns. A rule engine with fixed field order ran about 75 ns and 228 ns; the same engine without a field-order assumption ran about 172 ns and 370 ns. The handwritten path finds the closing quote; the rule path also checks characters inside the value, so the two measurements cover different checks. With field order held fixed, the handwritten path is cheaper in continuous parse. When string values are short, continuous parse prefers the byte loop for quotes, and the vector search costs less from a cold start. A changed order, an extra field, or whitespace returns failure, falls back to an order-free scan, and increments a failure count so format drift is visible.
 
 ```cpp
 #include <cstdint>
@@ -42400,6 +42400,131 @@ bool mutation_caught(int64_t leaves, int64_t fill) {
 }
 ```
 
+**Dedup keys follow set semantics, and a write after lock expiry still carries a fence token**
+
+When request fields are serialized and then hashed, a change in identifier order or a duplicate identifier changes the dedup key. Computing the same fixed list twice checks that one input. A property test writes down the condition that must always hold: the same business identifiers, after a change of order or with duplicates present, keep the same dedup key. After a random input fails, it shrinks to a shortest counterexample, commonly two identifiers swapped, and the same identifier appearing twice versus once. Before serialization the identifiers are written into a stack buffer, sorted, stripped of adjacent duplicates, and then hashed. The property tests stay in the test tree with the implementation and run before merge.
+
+A lock with an expiry checks the holder token on delete; after expiry the earlier holder can still write the result back. Quota cap 10, used 9: thread A takes the lock and reads used 9; A exceeds the lock lifetime in a slow query or a long stall, and the lock expires; thread B takes a new lock, writes used to 10, and deletes its own lock after checking the token; A resumes and writes used to 11. When A deletes the lock the token no longer matches, the delete is skipped, and the quota is already over the cap. Each write carries a monotonic fence token, and the store rejects a write whose token is less than or equal to the currently accepted token. The quota can also be updated under a condition: the write lands when used plus this amount stays within the cap.
+
+If an invariant only requires the output to be sorted, and does not require the output to contain every input element, an empty output is sorted and the check reports a pass. Before an invariant enters the merge check, break the implementation and confirm the check fails, then restore the correct implementation and confirm a pass. A model draft may be generated by a tool; a model checker or a constraint solver decides whether it holds. Even a complete draft still yields a counterexample when the logic has a hole. Core assertions keep a hash; weakening an assertion fails the merge. Each model binds to a source path and a commit hash. After protected source changes, verification turns pending and the previous pass result is void.
+
+Verification scope follows the cost of failure. Field maps and ordinary queries use unit tests and null checks. Parse, concat, and dedup hashing run property tests directly on the implementation. Locks, ledger totals, permission matrices, and retry after timeout use exhaustive interleavings or constraint solving. Interactive theorem proving of the whole service stays off this business path.
+
+```cpp
+#include <cstdint>
+
+int canon_ids(const uint32_t* in, int n, uint32_t* out, int cap) {
+    if (n < 0 || n > cap) return -1;
+    for (int i = 0; i < n; ++i) out[i] = in[i];
+    for (int i = 1; i < n; ++i) {
+        uint32_t x = out[i];
+        int j = i;
+        while (j > 0 && out[j - 1] > x) {
+            out[j] = out[j - 1];
+            --j;
+        }
+        out[j] = x;
+    }
+    int w = 0;
+    for (int i = 0; i < n; ++i)
+        if (w == 0 || out[i] != out[w - 1]) out[w++] = out[i];
+    return w;
+}
+
+uint64_t mix_ids(const uint32_t* p, int n) {
+    uint64_t h = 14695981039346656037ull;
+    for (int i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+uint64_t lock_key(const uint32_t* ids, int n, uint32_t* scratch, int cap) {
+    int m = canon_ids(ids, n, scratch, cap);
+    if (m < 0) return 0;
+    return mix_ids(scratch, m);
+}
+
+bool same_set_same_key(const uint32_t* a, int na, const uint32_t* b, int nb,
+                       uint32_t* sa, uint32_t* sb, int cap) {
+    return lock_key(a, na, sa, cap) == lock_key(b, nb, sb, cap);
+}
+
+struct FenceSlot {
+    uint64_t last_tok{0};
+    int32_t used{0};
+    int32_t cap{0};
+};
+
+bool take_quota(FenceSlot& s, uint64_t tok, int32_t add) {
+    if (tok <= s.last_tok) return false;
+    if (add <= 0 || s.used > s.cap - add) return false;
+    s.used += add;
+    s.last_tok = tok;
+    return true;
+}
+
+bool cond_add(int32_t& used, int32_t cap, int32_t add) {
+    if (add <= 0 || used > cap - add) return false;
+    used += add;
+    return true;
+}
+
+bool only_sorted(const int* a, int n) {
+    for (int i = 1; i < n; ++i)
+        if (a[i] < a[i - 1]) return false;
+    return true;
+}
+
+void sort_copy(const int* in, int n, int* out) {
+    for (int i = 0; i < n; ++i) out[i] = in[i];
+    for (int i = 1; i < n; ++i) {
+        int x = out[i];
+        int j = i;
+        while (j > 0 && out[j - 1] > x) {
+            out[j] = out[j - 1];
+            --j;
+        }
+        out[j] = x;
+    }
+}
+
+bool perm_and_sorted(const int* in, int ni, const int* out, int no, int* sa, int* sb) {
+    if (ni != no) return false;
+    if (!only_sorted(out, no)) return false;
+    sort_copy(in, ni, sa);
+    sort_copy(out, no, sb);
+    for (int i = 0; i < ni; ++i)
+        if (sa[i] != sb[i]) return false;
+    return true;
+}
+
+uint64_t spec_hash(const char* p, int n) {
+    uint64_t h = 14695981039346656037ull;
+    for (int i = 0; i < n; ++i) {
+        h ^= static_cast<uint8_t>(p[i]);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+bool spec_locked(uint64_t got, uint64_t locked) { return got == locked; }
+
+struct ModelBind {
+    uint64_t src_sha{0};
+    uint8_t stale{0};
+};
+
+void on_src_change(ModelBind& m, uint64_t now_sha) {
+    if (now_sha != m.src_sha) m.stale = 1;
+}
+
+bool model_green(const ModelBind& m, bool checker_ok) {
+    return checker_ok && m.stale == 0;
+}
+```
+
 
 ### 46. One live order aligns a futures target, and split today-yesterday books close yesterday first
 A contract can carry several strategy contexts. Each context returns an integer target, and the contract target is their sum. The core keeps one unfinished order on that contract and uses it to move the real long and the real short to the target size. A buy takes the ask. A sell hits the bid. An exchange that stores today and yesterday in separate fields sends close-yesterday first. An exchange that stores the position as one number covers the whole side with one plain close.
@@ -43792,7 +43917,7 @@ int64_t step_prod(int64_t a, int64_t b, int64_t da, int64_t db, int64_t ab) {
 
 The hard part of a trading path is often not one function, but protocol, risk, account state, and latency constraints tangled together. Split by duty: ingress, codec, risk decision, ledger, and forward each keep a clear input and output. Stop splitting when a subproblem is simple enough to implement and verify alone. Business rules that belong to the domain do not disappear; architecture is there to hold down duplicate implementations, cyclic dependencies, shared state with no owner, and extra cross-process copies.
 
-After the modules are cut, write the collaboration contracts. The interface contract states the call and the return. The data contract states field units, precision, and version. The state contract states who owns the state and when it becomes visible. The order contract states whether events are ordered and how reordering is handled. The idempotency contract states whether a repeated request may apply a second side effect. The time contract states whether a result is still valid after a timeout. The failure contract states retry and compensation. The consistency contract states which invariants must always hold. If risk reservation and order send leave those contracts unwritten, complexity moves from inside the modules onto the joints.
+After the modules are cut, write the collaboration contracts. The interface contract states the call and the return. The data contract states field units, precision, and version. The state contract states who owns the state and when it becomes visible. The order contract states whether events are ordered and how reordering is handled. The idempotency contract states whether a repeated request may apply a second side effect. The time contract states whether a result is still valid after a timeout. The failure contract states retry and compensation. The consistency contract states which invariants must always hold. After a lock or a reservation expires, the quota and the lock conclusion read earlier are void. Checking the token on delete prevents a holder from deleting another holder's lock. A later write from the original holder after expiry is rejected by a fence token or by a conditional update on the store. If risk reservation and order send leave those contracts unwritten, complexity moves from inside the modules onto the joints.
 
 Testability is a reverse check on the cut. Estimated position should be unit-testable from opening size, fills, and working size alone; a codec should not need a live TCP session. After local tests pass, integration still has to cover reservation success with send failure, retry after timeout, and fill versus ack arriving out of order. Split too far and interface count, handoffs, and runtime copies raise the total cost again. On a low-latency path, one extra cross-core handoff often costs more than a few lines saved inside a module.
 
