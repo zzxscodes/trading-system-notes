@@ -1284,6 +1284,14 @@ After the CPU is bound, kernel threads (such as ksoftirqd, kworker) may still pr
 
 RPS/RFS steer softirq toward the core that runs the application thread. When the NIC already splits queues with RSS, turning on RFS pulls packet processing onto isolated cores and undoes isolation.
 
+**A second runnable thread on an isolated CPU makes nohz_full reopen the periodic tick**
+
+`isolcpus=domain` removes the listed CPUs from the kernel's general scheduling domain. That CPU list is fixed at boot. To change the isolated set at run time, set cgroup v2 `cpuset.cpus.partition` to `isolated` in place of `domain`. `isolcpus=managed_irq` still belongs on the boot command line; it moves device-managed interrupts off the isolated CPUs.
+
+From Linux 4.17, `sched_tick_remote` offloads the leftover 1 Hz tick on an isolated CPU onto the global workqueue. This requires `/sys/devices/virtual/workqueue/cpumask` to already restrict the workqueue to housekeeping CPUs. From Linux 4.14, enabling `nohz_full` also enables `rcu_nocbs`. A system based on a 3.10 kernel must configure `rcu_nocbs` separately and pin the `rcuo` kernel threads to housekeeping CPUs.
+
+When an isolated CPU has only one runnable `SCHED_OTHER` thread, the kernel can stop that CPU's periodic tick. When a second runnable `SCHED_OTHER` thread appears on the same isolated CPU, the kernel restores the 250 Hz or 1000 Hz periodic tick, even if the second thread is a monitor process that wakes only occasionally. Even with a single thread, `SCHED_DEADLINE`, a POSIX CPU timer, or a sampling perf event reopens the periodic tick. Run only one hot-path thread on an isolated CPU.
+
 ```shell
 # isolation CPUs and default IRQ CPUs must not overlap
 grub_cmdline="isolcpus=domain,managed_irq,2,3,6,7 nohz_full=2,3,6,7 rcu_nocbs=2,3,6,7 irqaffinity=0,1,4,5"
@@ -2458,6 +2466,16 @@ TLB:       4493       6108      73789       5014   TLB shootdowns
 ```
 
 **Cost of TLB Shootdowns**: When one core modifies page tables (e.g. `munmap`, `mprotect`, THP compaction), it must send IPIs (Inter-Processor Interrupts) to all other cores that may have cached the corresponding page table entries, invalidating their TLBs. This process is called a TLB Shootdown. IPIs are hardware interrupts — the target cores must pause their current work to handle them, with latency typically in the microsecond range. On many-core systems (especially servers), a single TLB Shootdown may need to interrupt dozens of cores, creating a broadcast storm. This is the fundamental reason why low-latency systems prohibit dynamic memory mapping operations on the hot path and disable THP and NUMA balancing — it's not just the local TLB miss cost, but the IPI-driven disruption to all other cores. Monitor with `perf stat -e tlb:tlb_flush` or `watch -d 'grep TLB /proc/interrupts'` ([whichisfaster.dev/tlb_shootdown](https://whichisfaster.dev/q/tlb_shootdown.html)).
+
+**A background thread in the same process that changes page tables sends a TLB-invalidation interrupt to the hot-path thread on an isolated CPU**
+
+The hot-path thread is already pinned to an isolated CPU and no longer allocates from the heap at run time, and P99.99 can still rise repeatedly during operation. A common cause is the monitor, metrics, or log threads in the same process: they run on non-isolated CPUs and share one address space and one page table with the hot path. After the hot-path thread has run on a CPU, the kernel records that CPU in the address space's `mm_cpumask`. Any later call from a thread of the same process to `munmap`, an `mprotect` that lowers mapping permissions, or `madvise(..., MADV_DONTNEED)` on unlocked pages updates the TLB generation and sends a synchronous inter-processor interrupt to the other CPUs in `mm_cpumask`, asking those CPUs to invalidate the corresponding TLB entries. A sleeping CPU can defer the TLB flush until it next enters that address space. A hot-path CPU that is running that address space must handle the interrupt immediately, and the TLB count for that CPU in `/proc/interrupts` increases. One interrupt can stall the hot path for a few microseconds to tens of microseconds. When background threads free memory in bulk, or when request traffic rises, queueing stretches that stall into milliseconds.
+
+`mlockall(MCL_CURRENT | MCL_FUTURE)` locks process pages in physical memory and avoids page faults caused by swap-out. `MADV_DONTNEED` fails on an ordinary locked mapping. `MADV_DONTNEED_LOCKED`, added in Linux 5.18, and HugeTLB mappings are not subject to that restriction. `mlockall` does not stop `munmap` or a permission-lowering `mprotect` from sending inter-processor interrupts.
+
+When glibc sets `M_TRIM_THRESHOLD` to -1, it only checks whether the main arena returns unused heap to the operating system. Non-main arenas used by other threads can still shrink the heap after `free` and call `munmap` or `MADV_DONTNEED`. After `M_MMAP_MAX` is set to 0, a non-main arena can still grow or shrink through `mmap` and `mprotect`. Setting `M_ARENA_MAX` to 1 makes every thread share the main arena and avoids shrinkage of non-main arenas, at the cost of all threads contending for one heap lock.
+
+On bare metal, allocate explicit 2 MiB or 1 GiB huge pages at start-up, call `mlockall`, then write each page so that page-table entries exist before the hot path starts. The hot-path process does not call mapping-release interfaces at run time. Move monitoring, config fetch, offline compression, and log writes to another process; the two processes exchange data through preallocated shared memory. After the address spaces are separate, a `munmap` in the background process does not send a TLB-invalidation interrupt to the hot-path CPU, because that CPU is not in the background process's `mm_cpumask`.
 
 **3. Reasonably choose data structure**
 
@@ -11767,9 +11785,9 @@ void flush_denormals() {
 }
 ```
 
-**Filter a marker by its first and last bytes together**
+**When searching for a known-length marker, compare the first byte and the last byte first**
 
-A marker of known length is searched in the raw bytes of a message. The bytes in the middle are compared only when the first byte and the last byte of a candidate both match. One load takes 32 bytes. The first byte and the last byte are each compared with the marker, the two compare results are combined with a bitwise and, and the vector is reduced to an integer. Only bits that are 1 run the middle compare. A marker of length 1 or 2 has no middle. When the tail of the window cannot fill 32 bytes, the remaining starts check the first and last bytes one by one, then the middle.
+Search the raw bytes of a message for a marker of known length. Compare the middle bytes of a candidate start only after both its first byte and its last byte match. One load takes 32 bytes. Compare the first bytes and the last bytes separately against the marker's first byte and last byte, combine the two compare results with a bitwise AND, and pack them into an integer. A start whose corresponding bit is 1 then runs the middle compare. A marker of length 1 or 2 has no middle bytes. When the remaining length at the tail of the buffer is too short for another 32-byte load, the remaining starts compare the first and last bytes one by one, then compare the middle.
 
 ```cpp
 #include <cstddef>
@@ -11803,17 +11821,17 @@ size_t find_mark(const char* buf, size_t n, const char* mark, size_t k) {
 }
 ```
 
-**Choose vector compares from remaining length when splitting on a delimiter**
+**When splitting fields on a delimiter, choose the vector width from the remaining slice length**
 
-Text quotes, FIX, and line-oriented logs repeatedly locate the next delimiter. A byte-by-byte compare grows linearly with search distance. When the target sits past 4 KiB, one search is about 950 ns; a vector path that compares 16 or 32 bytes at a time is about 25 ns. The vector path loads from the current address without an alignment requirement, compares each lane with a broadcast of the target byte, packs the equal results into a bit mask, and uses the count of trailing zeros to get the first hit. Which slot in the window holds the target leaves the compare instructions unchanged.
+Text quotes, FIX, and line-oriented logs repeatedly locate the next delimiter. The cost of a byte-by-byte compare grows linearly with search distance. When the target byte lies past 4 KiB, one search takes about 950 ns; a vector path that compares 16 or 32 bytes at a time takes about 25 ns. The vector path loads 16 or 32 bytes from the current address; the start address need not be aligned to the vector width. Each loaded byte is compared with the target byte at the same time, the compare results are packed into a bit mask, and the number of trailing zeros in the mask gives the first hit. The compare instructions are the same regardless of which position in the load window holds the target byte.
 
-Vector width follows the CPU instruction set together with the length of the slice passed in. Below 16 remaining bytes, compare one byte at a time; 16 to 31 bytes use a 16-byte vector; 32 bytes and above use a 32-byte vector. The length of the slice is the dispatch key. A quote at byte 6 inside a 100-byte slice still takes the 32-byte path; a 10-byte slice takes the byte loop. A string value therefore passes the whole remainder from the current position to the end of the message: the symbol itself is only a few bytes, yet a long remainder can still take the vector path.
+Vector width is chosen from the instruction set the CPU supports and from the length of the slice passed in. If the remaining length is less than 16 bytes, compare one byte at a time; a length of 16 to 31 bytes uses a 16-byte vector; a length of 32 bytes or more uses a 32-byte vector. The choice depends on the length of the passed slice, not on where the target byte actually appears. If a quote sits at byte 6 and the passed slice is 100 bytes long, the 32-byte vector is still used; if the passed slice is only 10 bytes, the search must compare one byte at a time. When reading a string value, pass the whole remainder from the current position to the end of the message. The symbol itself may be only a few bytes; as long as the remaining length is large enough, the search can still use the vector path.
 
-The first call at run time tests AVX2, stores the chosen search function in a pointer, and later calls go through that pointer. One binary can run on different CPUs. The search is then usually not inlined into the caller, and each search pays one indirect call. When remaining length is at most 16 bytes, the indirect call leaves the vector search slower than a byte loop: about 4.5 ns versus 2.1 ns with 8 bytes before the target, and about 4.5 ns versus 3.9 ns with 16 bytes. With 32 bytes the figures are about 5.4 ns versus 7.6 ns, with 64 bytes about 5.5 ns versus 14.7 ns, with 256 bytes about 6.7 ns versus 81.5 ns, and with 1024 bytes about 10.3 ns versus 255 ns. The gap grows with distance.
+The first call at run time tests whether the CPU supports AVX2, stores the chosen search function in a function pointer, and later calls go through that pointer. One binary must run on different CPUs, so the search function usually cannot be inlined into the caller, and each search pays one extra indirect call. When the remaining length is at most 16 bytes, that indirect call makes the vector search slower than a byte loop: with 8 bytes before the target, the vector search takes about 4.5 ns and the byte loop about 2.1 ns; with 16 bytes, the figures are about 4.5 ns and about 3.9 ns. With 32 bytes they are about 5.4 ns versus 7.6 ns, with 64 bytes about 5.5 ns versus 14.7 ns, with 256 bytes about 6.7 ns versus 81.5 ns, and with 1024 bytes about 10.3 ns versus 255 ns. The longer the search distance, the larger the vector path's advantage.
 
-A reverse search steps vector windows from the tail toward the head and takes the highest set bit in the mask as the last hit. Walking every hit continues from the next byte, and the index is relative to the whole buffer. When a value may end at either of two bytes, one compare checks both broadcasts and keeps the earlier hit. An integer skips the end search: accumulate digits and stop at the first non-digit byte.
+A reverse search moves the vector window from the tail of the buffer toward the head and takes the highest set bit in the mask as the last occurrence. To find every occurrence of the target byte, continue from the next byte after a hit; the returned index is relative to the whole buffer. When a value may end at either of two bytes, one compare matches both target bytes and keeps the earlier position. An integer does not search for an end first: accumulate digits and stop at the first non-digit byte.
 
-When the same substring is searched across many messages, the first byte, the last byte, and the middle span are stored at start-up, and the hot path reuses that prepared search string. Splitting logs on newlines, where the search distance often exceeds 32 bytes, is a clear win for the vector path. When values are only a few bytes and messages arrive back to back, or when a delimiter appears every few bytes, a byte loop is the better fit.
+When the same substring must be searched in many messages, start-up records the first byte, the last byte, and the middle bytes of that substring, and the hot path reuses that record. Splitting logs by line, where the search distance often exceeds 32 bytes, is a clear benefit for the vector search. When field values are only a few bytes and messages arrive back to back, or when a delimiter appears every few bytes on average, a byte loop is cheaper.
 
 ```cpp
 #include <cstdint>
@@ -12444,6 +12462,55 @@ struct ActiveSum {
         Counter* prev = cell.exchange(next, std::memory_order_acq_rel);
         gate.flip_and_wait();
         return prev;
+    }
+};
+```
+
+**When risk config is updated online, the writer checks whether a reader still uses the old slot after switching slots**
+
+When risk caps and the route table must be replaced at run time, the config is kept in two slots. A reader that starts a read first increments the epoch so that it becomes odd, then executes a `seq_cst` fence, then reads the current slot. When the reader finishes the read, it increments the epoch again so that it becomes even. The writer first writes a complete new config into the other slot, switches the current slot index with `release` semantics, then executes a `seq_cst` fence, then reads the epoch. If the epoch is odd, a reader is still on the old slot; the writer waits until the epoch becomes even before writing the next round.
+
+x86-64 allows Store-Load reordering. If the writer switches the slot index and then reads the epoch without a `seq_cst` fence in between, it may observe the previous even value, conclude that no reader is present, and the next write overwrites a slot that is still being read. After both the reader and the writer execute `seq_cst` fences, the slot index seen by the reader and the epoch seen by the writer constrain each other: the writer does not start the next overwrite until it has confirmed that old readers have left.
+
+```cpp
+#include <atomic>
+#include <cstdint>
+
+struct alignas(64) RuleSlot {
+    int32_t cap[1024]{};
+};
+
+class SnapRules {
+    RuleSlot slots_[2];
+    std::atomic<uint32_t> live_{0};
+    alignas(64) std::atomic<uint64_t> epoch_{0};
+
+    static void spin_pause() {
+        __asm__ volatile("pause" ::: "memory");
+    }
+
+public:
+    const RuleSlot& begin_read(uint64_t& ep) noexcept {
+        ep = epoch_.load(std::memory_order_relaxed) + 1;
+        epoch_.store(ep, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return slots_[live_.load(std::memory_order_acquire)];
+    }
+
+    void end_read(uint64_t ep) noexcept {
+        epoch_.store(ep + 1, std::memory_order_release);
+    }
+
+    void publish_next(void (*fill)(RuleSlot&)) {
+        uint32_t nxt = live_.load(std::memory_order_relaxed) ^ 1u;
+        fill(slots_[nxt]);
+        live_.store(nxt, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        uint64_t ep = epoch_.load(std::memory_order_acquire);
+        if (ep & 1ull) {
+            while (epoch_.load(std::memory_order_acquire) == ep)
+                spin_pause();
+        }
     }
 };
 ```
@@ -15004,6 +15071,8 @@ On a shared cloud instance, P99 can still jump tens of microseconds after `isolc
 + Non-zero `%steal` means the host gave the timeslice away. Stop-Start the instance so it lands on a quieter host.
 + The guest cannot lock Uncore or PCIe ASPM. `idle=poll` and `intel_pstate=disable` are no-ops when cpufreq sysfs is missing.
 + Use a Cluster Placement Group for multi-instance RTT on the same ToR. Cross-datacenter milliseconds are not a kernel-parameter problem.
++ Busy polling on many CPUs, and the boot parameter `idle=poll`, raise processor-package power and can trigger thermal throttling. Higher single-core Intel turbo levels require other CPUs in the same package to be idle. When every CPU is busy-polling, the all-core frequency drops and the ordinary compute path slows. `intel_idle.max_cstate=0` only disables the `intel_idle` driver; the kernel then uses `acpi_idle`, and the CPU can still enter idle states other than C0. On bare metal, open `/dev/cpu_dma_latency` and write the allowed wake-up latency; keep that file descriptor open for the life of the process.
++ On a host with a CPU quota or oversubscription, busy polling quickly consumes the CPU quota of a scheduling period and then triggers tens of milliseconds of CFS throttling, or the hypervisor may take the CPU away. When one end of a single-producer single-consumer queue is preempted and the other end spins, the backlog is usually worse than when both ends block. Calling `mlockall` in a memory-limited container is constrained by `CAP_IPC_LOCK` and `RLIMIT_MEMLOCK`; after pages are locked, the kernel has fewer reclaimable pages, and memory exhaustion is more likely to trigger a hard kill. A static `isolcpus` list on the boot command line does not follow container migration; after the container is scheduled onto other CPUs, the original isolated set no longer matches the CPUs actually in use.
 
 ```shell
 mpstat 1
@@ -15020,6 +15089,53 @@ Use `rtla` for OS noise on isolated cores. Do not judge tails from `handle()` ti
 ```shell
 sudo rtla osnoise run -c 2,3,6,7 -d 10s -q
 sudo rtla timerlat hist -c 2,3,6,7 -d 30s
+```
+
+**Average latency reflects the ordinary compute path; P99.99 reflects occasional stalls and the queueing they cause**
+
+Cutting another 10 microseconds from the main path mainly changes average latency. A 5-millisecond spike that appears every few minutes has two sources: one system stall lasting several milliseconds, such as a firmware SMI or container CPU throttling; or a hot-path stall of tens of microseconds that queue backlog then stretches into milliseconds. A closed-loop load test sends the next request only after the previous response arrives. Requests that should have been sent during the stall, and were delayed, never enter the sample, so the measured P99.99 is lower than the true tail latency. A fixed-rate load test must record those delayed samples against the planned send interval. Record the TSC at enqueue and at completion: a single request that suddenly takes 5 milliseconds points first to firmware SMI or thread preemption; a single request of only tens of microseconds together with a longer queue points first to an inter-processor interrupt or a pile-up of device interrupts.
+
+Running `oslat` or `osnoise` on an idle isolated CPU that is not running the business process does not observe TLB-invalidation interrupts sent by background threads of that process, because that idle CPU is not in the business process's `mm_cpumask`. Read `/proc/interrupts` before and after a latency spike and compare the increment of the local timer interrupt, the TLB interrupt, and the NIC queue interrupt on the business CPU. If the TLB count rises, enable `tlb:tlb_flush` tracing and find the thread that called `munmap` or a similar interface and triggered the remote TLB invalidation. `perf sched` records scheduling switches; it does not see SMI, and it does not see interrupts or inter-processor interrupts that do not cause a context switch. Running sampling-mode `perf record` on a hot-path CPU that has `nohz_full` lets `PERF_EVENTS` reopen the periodic tick, so the measured spikes include stalls introduced by the measurement tool itself.
+
+On Linux x86-64, `clock_gettime(CLOCK_MONOTONIC)` reads time in user space through the vDSO and does not enter the kernel. The outer read is a seqlock: when a housekeeping CPU updates the time page it writes an odd version, the hot path spins and retries after seeing an odd version, and the cache line of that time page also moves between CPUs. If the measurement is only in-process microseconds, and the CPU supports a constant-rate TSC and a TSC that continues counting during idle, and the kernel has not reported an unstable TSC, the hot path can instead read a TSC count with ordering constraints. Start-up measures the TSC frequency against `CLOCK_MONOTONIC_RAW`; the hot path stores only the 64-bit raw count.
+
+Asynchronous logging writes fixed-size raw arguments and TSC counts into a lock-free single-producer single-consumer queue. Formatting and disk writes are done by a separate log process that takes records from shared memory. If log consumption stays on a thread of the same process that runs on a non-isolated CPU, that thread must always use preallocated fixed-size buffers and must not call `munmap` at run time.
+
+```cpp
+#include <cstdint>
+#include <immintrin.h>
+#include <x86intrin.h>
+
+inline uint64_t tsc_begin() noexcept {
+    _mm_lfence();
+    uint64_t t = __rdtsc();
+    _mm_lfence();
+    return t;
+}
+
+inline uint64_t tsc_end() noexcept {
+    unsigned aux = 0;
+    uint64_t t = __rdtscp(&aux);
+    _mm_lfence();
+    return t;
+}
+
+struct TailFix {
+    int64_t expect_ns{0};
+    int64_t last_ns{0};
+};
+
+void record_with_gap(TailFix& t, int64_t now_ns, int64_t value_ns, void (*emit)(int64_t)) {
+    emit(value_ns);
+    if (t.expect_ns <= 0) {
+        t.last_ns = now_ns;
+        return;
+    }
+    int64_t late = now_ns - t.last_ns;
+    for (int64_t miss = t.expect_ns; miss < late; miss += t.expect_ns)
+        emit(miss);
+    t.last_ns = now_ns;
+}
 ```
 
 1. **Important method**
@@ -20292,6 +20408,7 @@ A single `_mm_crc32_u64` accumulator is latency-bound (~3 cycles), so the theore
 + **Median latency (P50)**: It better reflects the latency performance of typical scenarios and excludes the influence of outliers.
 + **Tail delay (P99/P999)**: The maximum delay that 99%/99.9% of operations can complete. It is crucial for systems with extremely high stability requirements (such as market maker systems) and needs to be controlled at the microsecond level or even nanosecond level.
 + **Delay Variance**: Measures the degree of delay fluctuation. Low variance means that the system performance is more stable and avoids strategy failure due to delay jitter.
++ **P99.99**: Determined by occasional system-level stalls and by the queue wait after those stalls. Average latency reflects the cost of the ordinary compute path. Cutting a few more microseconds from the main path does not remove a millisecond system stall, or the wait that a stall of tens of microseconds produces after the queue amplifies it.
 
 **Send latency counts only orders that were sent, and the times are written by a switch or a tap**
 
@@ -31635,7 +31752,7 @@ public:
 + **Trade-off**: larger `MaxTag` costs more memory; rare/huge tags can use a side map instead of growing the sparse array unboundedly
 + **Caveat**: repeating groups that reuse the same tag will overwrite `entries_[tag]`; handle groups with group-aware storage
 
-The scan stage first finds the `0x01` that ends a field, then locates `=` inside that field. Fields such as `35=D`, `55=AAPL`, and `44=189.25` usually place the delimiter only a few to a few dozen bytes ahead. A byte scan on those short fields costs about as much as a vector search. A binary field whose value may contain `0x01` is read by the length field in the message. When splitting lines, a newline marks the end of a line; a trailing segment with no newline is an incomplete line and is held for the next receive.
+The scan stage first finds the field terminator `0x01`, then locates `=` inside that field. In fields such as `35=D`, `55=AAPL`, and `44=189.25`, the terminator usually appears after only a few to a few dozen bytes. On short fields, a byte-by-byte scan costs about as much as a vector search. A binary field whose value may contain `0x01` must be read according to the length field in the message; it cannot be split on `0x01`. When splitting by line, a newline marks the end of a line; a trailing segment with no newline is an incomplete line and is kept until the next receive, then concatenated.
 
 ```cpp
 #include <cstdint>
@@ -31846,9 +31963,9 @@ bool eat_key_with_comma(const char*& p, const char* end, const char* key) {
 }
 ```
 
-When field order is fixed, the parser walks the expected text and skips a separate key lookup. The text between adjacent values is fixed: match and skip that span, take the slice up to the closing quote of a string, and accumulate an integer until the first non-digit byte. The boolean tail is one of the two whole strings `true}}` and `false}}` and is compared directly. A quote search passes the remainder from the current position to the end of the message, so a short string can still meet the length threshold for a vector search. String values are treated as unescaped; a slice that must live longer is copied later. Digits accumulate as they arrive, and each step checks the 64-bit cap before multiplying.
+When field order is fixed, the parser advances according to the text it already expects and does not look up key names separately. The text between two adjacent values is fixed: compare and skip that whole span; after finding the closing quote of a string, take the slice in between; accumulate an integer digit by digit until the first non-digit byte. The boolean at the end of the message is one of the two complete strings `true}}` and `false}}`, which can be compared directly. When searching for the closing quote, pass the remaining bytes from the current position to the end of the message to the search function. The string itself may be short; if the remaining length is large enough, the search can still use the vector path. String values are treated as containing no escape sequences; if a slice must remain valid after this parse, copy it into an owned buffer. Integers accumulate according to the digits that arrive; before each accumulation, check that the 64-bit limit is not exceeded.
 
-On 1024 synthetic fill messages of 169 to 180 bytes, a fixed-order handwritten parser that finds quotes with a byte loop ran about 61 ns in continuous parse and about 172 ns from a cold start; the same handwritten parser with a vector quote search ran about 69 ns and 143 ns. A rule engine with fixed field order ran about 75 ns and 228 ns; the same engine without a field-order assumption ran about 172 ns and 370 ns. The handwritten path finds the closing quote; the rule path also checks characters inside the value, so the two measurements cover different checks. With field order held fixed, the handwritten path is cheaper in continuous parse. When string values are short, continuous parse prefers the byte loop for quotes, and the vector search costs less from a cold start. A changed order, an extra field, or whitespace returns failure, falls back to an order-free scan, and increments a failure count so format drift is visible.
+On a comparison of 1024 synthetic fill messages of 169 to 180 bytes each: a handwritten parser with fixed field order that finds quotes with a byte loop ran about 61 ns in continuous parse and about 172 ns from a cold start; the same handwritten parser switched to a vector quote search ran about 69 ns in continuous parse and about 143 ns from a cold start. Splitting fields with lexical rules and a fixed field order ran about 75 ns in continuous parse and about 228 ns from a cold start; splitting with lexical rules and no field-order constraint ran about 172 ns in continuous parse and about 370 ns from a cold start. The handwritten parser only finds the closing quote; the lexical rules also check characters inside the value, so the two implementations check different content. With field order held fixed, the handwritten parser is cheaper in continuous parse. When string values are short, continuous parse prefers a byte loop for quotes, and a cold start costs less with the vector search. A changed field order, an extra field, or whitespace returns failure, falls back to a scan that does not assume field order, and increments a failure count so a change in message format is visible.
 
 ```cpp
 #include <cstdint>
@@ -42400,15 +42517,15 @@ bool mutation_caught(int64_t leaves, int64_t fill) {
 }
 ```
 
-**Dedup keys follow set semantics, and a write after lock expiry still carries a fence token**
+**Normalize the dedup key by set semantics; a write after lock expiry still carries a fence token**
 
-When request fields are serialized and then hashed, a change in identifier order or a duplicate identifier changes the dedup key. Computing the same fixed list twice checks that one input. A property test writes down the condition that must always hold: the same business identifiers, after a change of order or with duplicates present, keep the same dedup key. After a random input fails, it shrinks to a shortest counterexample, commonly two identifiers swapped, and the same identifier appearing twice versus once. Before serialization the identifiers are written into a stack buffer, sorted, stripped of adjacent duplicates, and then hashed. The property tests stay in the test tree with the implementation and run before merge.
+Serializing request parameters and then hashing them changes the dedup key when identifier order changes or a duplicate identifier appears. Computing the same fixed set of identifiers twice only verifies that this one input produces the same result. A property test checks a condition that must always hold: for the same batch of business identifiers, the dedup key must stay the same regardless of input order and regardless of duplicate items. After a random input fails, the test framework shrinks the input to a shortest counterexample; common cases are two identifiers swapped, and the same identifier appearing twice versus once. Before serialization, write the identifiers into a stack buffer, sort them, delete adjacent duplicates, then compute the hash. Keep these property tests in the test directory with the implementation, and run them before every merge.
 
-A lock with an expiry checks the holder token on delete; after expiry the earlier holder can still write the result back. Quota cap 10, used 9: thread A takes the lock and reads used 9; A exceeds the lock lifetime in a slow query or a long stall, and the lock expires; thread B takes a new lock, writes used to 10, and deletes its own lock after checking the token; A resumes and writes used to 11. When A deletes the lock the token no longer matches, the delete is skipped, and the quota is already over the cap. Each write carries a monotonic fence token, and the store rejects a write whose token is less than or equal to the currently accepted token. The quota can also be updated under a condition: the write lands when used plus this amount stays within the cap.
+A distributed lock with an expiry checks the holder token on delete; after expiry, the previous holder may still write the result back to the store. Quota cap 10, currently used 9: thread A takes the lock and reads used 9; A exceeds the lock lifetime during a slow query or a long stall, and the lock expires and is released; thread B takes a new lock, updates used to 10, and deletes its own lock after checking the token; A resumes and updates used to 11. When A deletes the lock the token no longer matches, the delete is skipped, and the quota is already over the cap. Each write carries a monotonically increasing fence token, and the store rejects a write whose token is less than or equal to the currently accepted token. The quota can also be updated under a condition: the write takes effect when used plus this amount still does not exceed the cap.
 
-If an invariant only requires the output to be sorted, and does not require the output to contain every input element, an empty output is sorted and the check reports a pass. Before an invariant enters the merge check, break the implementation and confirm the check fails, then restore the correct implementation and confirm a pass. A model draft may be generated by a tool; a model checker or a constraint solver decides whether it holds. Even a complete draft still yields a counterexample when the logic has a hole. Core assertions keep a hash; weakening an assertion fails the merge. Each model binds to a source path and a commit hash. After protected source changes, verification turns pending and the previous pass result is void.
+If the check only requires the output to be sorted, and does not require the output to contain every element of the input, an empty output is sorted and the check reports a pass. Before adding an invariant to the merge check, deliberately break the implementation and confirm that the check fails, then restore the correct implementation and confirm that the check passes. A model draft may be generated by a tool; a model checker or a constraint solver decides whether the model holds. Even a complete draft still produces a counterexample when the logic has a hole. Core assertions keep a hash; weakening an assertion fails the merge. Each model is bound to a source path and a commit hash; after protected source changes, the verification state becomes pending and the previous pass result is discarded.
 
-Verification scope follows the cost of failure. Field maps and ordinary queries use unit tests and null checks. Parse, concat, and dedup hashing run property tests directly on the implementation. Locks, ledger totals, permission matrices, and retry after timeout use exhaustive interleavings or constraint solving. Interactive theorem proving of the whole service stays off this business path.
+Verification scope follows the cost of a failure. Field maps and ordinary queries use unit tests and null checks. Parse, concatenation, and dedup hashing run property tests directly on the implementation. Locks, ledger totals, permission matrices, and retry after timeout use exhaustive thread interleavings or constraint solving. Interactive theorem proving of the whole service is not used as the verification method for this kind of business module.
 
 ```cpp
 #include <cstdint>
@@ -43917,7 +44034,7 @@ int64_t step_prod(int64_t a, int64_t b, int64_t da, int64_t db, int64_t ab) {
 
 The hard part of a trading path is often not one function, but protocol, risk, account state, and latency constraints tangled together. Split by duty: ingress, codec, risk decision, ledger, and forward each keep a clear input and output. Stop splitting when a subproblem is simple enough to implement and verify alone. Business rules that belong to the domain do not disappear; architecture is there to hold down duplicate implementations, cyclic dependencies, shared state with no owner, and extra cross-process copies.
 
-After the modules are cut, write the collaboration contracts. The interface contract states the call and the return. The data contract states field units, precision, and version. The state contract states who owns the state and when it becomes visible. The order contract states whether events are ordered and how reordering is handled. The idempotency contract states whether a repeated request may apply a second side effect. The time contract states whether a result is still valid after a timeout. The failure contract states retry and compensation. The consistency contract states which invariants must always hold. After a lock or a reservation expires, the quota and the lock conclusion read earlier are void. Checking the token on delete prevents a holder from deleting another holder's lock. A later write from the original holder after expiry is rejected by a fence token or by a conditional update on the store. If risk reservation and order send leave those contracts unwritten, complexity moves from inside the modules onto the joints.
+After the modules are cut, write the collaboration contracts. The interface contract states the call and the return. The data contract states field units, precision, and version. The state contract states who owns the state and when it becomes visible. The order contract states whether events are ordered and how reordering is handled. The idempotency contract states whether a repeated request may apply a second side effect. The time contract states whether a result is still valid after a timeout. The failure contract states retry and compensation. The consistency contract states which invariants must always hold. After a lock or a reservation expires, the quota and the lock conclusion read earlier are no longer valid. Checking the token on delete prevents deleting another holder's lock. A later write from the original holder after expiry is rejected by a fence token or by a conditional update on the store. If risk reservation and order send leave those contracts unwritten, complexity moves from inside the modules onto the joints.
 
 Testability is a reverse check on the cut. Estimated position should be unit-testable from opening size, fills, and working size alone; a codec should not need a live TCP session. After local tests pass, integration still has to cover reservation success with send failure, retry after timeout, and fill versus ack arriving out of order. Split too far and interface count, handoffs, and runtime copies raise the total cost again. On a low-latency path, one extra cross-core handoff often costs more than a few lines saved inside a module.
 
