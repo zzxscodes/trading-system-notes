@@ -4042,6 +4042,34 @@ inline related content
 
 **Pay more attention to the use of always_inline and noline**
 
+**A widely inlined check compares two values on the fast path and formats the error text in a separate function**
+
+A check macro called from many sites compares two values on the fast path, or tests only whether the status is success. Formatting the error message and writing the failure log belong in a function that is not inlined. When the process is about to exit because of that failure, the string allocated for the error message does not need to be destroyed. Each call site then uses tens to more than a hundred fewer bytes of code, and both binary size and instruction-cache occupancy fall.
+
+When a template parameter is used only to choose between two constant strings, replace it with an ordinary runtime argument; the number of instantiations is roughly halved. Hash-table operations that do not depend on the element type move into functions that are not inlined, and slow paths leave the header. When start-up inserts a large batch of map entries in succession, insert them in one bulk operation, so each insertion site does not expand its own copy of the insertion code. When a function is long and inlining it produced no measured speedup, move the definition from the header to the implementation file.
+
+```cpp
+#include <cstdint>
+
+bool check_ge(int a, int b) {
+    return a >= b;
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void check_ge_fail(int a, int b);
+
+inline void require_ge(int a, int b) {
+    if (check_ge(a, b)) return;
+    check_ge_fail(a, b);
+}
+
+int pick_name(bool split) {
+    return split ? 1 : 0;
+}
+```
+
 
 **Inline Assembly**
 
@@ -6189,6 +6217,42 @@ struct TightQuote {
 
 static_assert(sizeof(LooseQuote) == 48);
 static_assert(sizeof(TightQuote) == 32);
+```
+
+**Replace pointers with 32-bit indices, and give enums a narrower underlying type**
+
+On a 64-bit machine each pointer occupies 8 bytes. When a structure stores several pointers, store integer indices into a contiguous array instead. When the element count does not exceed the range of a 32-bit integer, an index uses 4 bytes, all elements stay contiguous, and cache locality improves. An enum with no specified underlying type usually occupies 4 bytes; when the value range allows it, write `enum class Side : uint8_t`, and each enumerator occupies 1 byte. Place fields that are read together next to each other. Keep hot read-only fields apart from frequently written fields, so a write to a mutable field is less likely to evict nearby read-only fields from cache. Move cold fields to the end of the struct, into a separate array, or behind one extra pointer access.
+
+When map keys are small integers or enums, index an array and stop using a hash table. When set elements are small integers, a bitmap records membership. Union is bitwise OR; intersection is bitwise AND. A bitmap with few bits stays inside the object and needs no separate allocation.
+
+When inner keys are short, a two-level nested map can become one map whose key is formed from two fields. When the first-level key is a long string and the same string maps to about a thousand subkeys, split into two levels: the first indexes by that string, and the second stores only the subkeys under that string. The long string is stored once; sequential access to several subkeys under the same string uses less cache.
+
+```cpp
+#include <cstdint>
+
+enum class Side : uint8_t { buy = 1, sell = 2 };
+
+struct PayHz {
+    int32_t hz[128]{};
+};
+
+int32_t clock_hz(const PayHz& t, uint8_t payload_type) {
+    return payload_type < 128 ? t.hz[payload_type] : 0;
+}
+
+struct ZoneBits {
+    uint64_t w[4]{};
+    bool has(uint32_t z) const {
+        return z < 256u && ((w[z >> 6] >> (z & 63u)) & 1ull);
+    }
+    void add(uint32_t z) {
+        if (z < 256u) w[z >> 6] |= 1ull << (z & 63u);
+    }
+};
+
+struct SlotRef {
+    uint32_t ix;
+};
 ```
 
 **AoS View + SoA Storage**
@@ -8374,6 +8438,60 @@ Loop vectorization needs to follow the priority of "prepare first, then transfor
 2. **Core transformation**: perform exchange/merge on nested loops, perform splitting on complex loops, perform chunking on large-scale data, and build loop structures adapted to parallel hardware;
 3. **Hardware Adaptation**: Adjust the expansion factor and block size according to the SIMD width of the CPU/GPU to ensure full utilization of hardware resources;
 4. **Edge processing**: Use loop stripping to process remaining data, and use sentinel technology to eliminate boundary judgments to avoid parallel efficiency being dragged down by edge logic.
+
+**Move temporary containers out of the loop and reserve once when the length is known**
+
+A container declared inside a loop, or an object with a heap buffer, is constructed and destroyed on every iteration and may grow. Compilers usually cannot move that declaration out of the loop themselves. Place the object outside the loop, clear it on each iteration, then write into it, so the allocated storage is reused. Strings, vectors, and similar containers grow to the largest length ever written into them; after a long run, reconstructing these containers at a fixed interval reclaims oversized capacity.
+
+When the length is known in advance, call `reserve` or `resize` once, then write by index, instead of growing through repeated `push_back`. Growing capacity by one element at a time makes the total cost quadratic. When element construction is expensive, `reserve` first, then `emplace_back`. Calling `resize` and then assigning constructs each element twice: once by default construction, and once by assignment.
+
+Use `std::sort` when equal elements need not keep their original relative order. Some `std::stable_sort` implementations allocate a temporary buffer and copy extra data. To sort large objects, sort an array of indices and then access the original objects by index, which avoids moving the large objects repeatedly. Use a move when the data can be moved. A temporary lookup table stores indices or pointers into the input objects and does not copy nested records.
+
+When scanning ASCII, first check the high bit of eight bytes at a time. When fewer than eight bytes remain, skip ASCII one byte at a time. When the whole string is ASCII and the length is not a multiple of eight, the scan does not need to enter the slower generic path.
+
+```cpp
+#include <cstdint>
+#include <cstring>
+
+struct LoopScratch {
+    char buf[256];
+    int n{0};
+
+    void clear() { n = 0; }
+
+    bool append(const char* p, int k) {
+        if (k < 0 || n + k > 256) return false;
+        std::memcpy(buf + n, p, static_cast<size_t>(k));
+        n += k;
+        return true;
+    }
+};
+
+int skip_ascii(const char* p, int n) {
+    int i = 0;
+    while (i + 8 <= n) {
+        uint32_t a = 0, b = 0;
+        std::memcpy(&a, p + i, 4);
+        std::memcpy(&b, p + i + 4, 4);
+        if (((a | b) & 0x80808080u) != 0) break;
+        i += 8;
+    }
+    while (i < n && static_cast<unsigned char>(p[i]) < 0x80u) ++i;
+    return i;
+}
+
+void sort_ix(uint32_t* ix, int n, const int64_t* key) {
+    for (int i = 1; i < n; ++i) {
+        uint32_t v = ix[i];
+        int j = i;
+        while (j > 0 && key[ix[j - 1]] > key[v]) {
+            ix[j] = ix[j - 1];
+            --j;
+        }
+        ix[j] = v;
+    }
+}
+```
 
 
 ### 17. Pointer memory access optimization
@@ -12515,6 +12633,47 @@ public:
 };
 ```
 
+**When the caller already synchronizes outside the type, the type itself takes no lock, and a batch of operations acquires the lock once**
+
+A type can be synchronized in two ways. A type locked by the caller takes no lock of its own; a type that locks internally can be called from multiple threads. Most general-purpose types are locked by the caller, so callers that do not need multi-thread synchronization do not pay for an internal lock. When typical use of a type already requires synchronization, put the lock inside the type, so the lock can later be sharded and caller code stays the same.
+
+Avoid overly fine-grained locking on the hot path. When releasing a whole tree of nodes, acquire the lock once at the entry and do not lock and unlock again during the walk. The sample below walks the whole tree and returns the nodes in one thread; a multi-threaded caller holds the lock at the entry. When a batch of deletes or lookups does not increase lock contention, finish them while the lock is still held. Do not make remote calls, touch files, or run long computations inside a critical section. A local object with an expensive destructor lengthens the hold time if it is destroyed before unlock. When the locking rule allows it, declare that object before the lock statement so destruction happens after unlock.
+
+When a structure protected by one lock is heavily contended, and the shards have no constraint that must be maintained together, split it into several locks and choose the shard from the hash of the key. When the sum of input bytes and output bytes is below about 16 KiB, finish the conversion on the current thread and avoid the context switch of posting the work to a thread pool. Parallel work is partitioned by batch; do not start a separate parallel task for each element. When spare CPU is unavailable, or memory bandwidth is already saturated, parallelism may not help.
+
+```cpp
+#include <cstdint>
+
+struct NodePool {
+    uint32_t next[64];
+    uint32_t head{0};
+    uint32_t n{0};
+
+    void release_tree(uint32_t root) {
+        uint32_t stack[64];
+        int sp = 0;
+        if (root < n) stack[sp++] = root;
+        while (sp) {
+            uint32_t u = stack[--sp];
+            uint32_t c = next[u];
+            next[u] = head;
+            head = u;
+            if (c < n && sp < 64) stack[sp++] = c;
+        }
+    }
+};
+
+constexpr int kInlineBytes = 16384;
+
+bool cast_inline(int n, int tin, int tout) {
+    return n * (tin + tout) < kInlineBytes;
+}
+
+uint32_t shard_of(uint32_t h, uint32_t nshard) {
+    return h & (nshard - 1u);
+}
+```
+
 ### 25. Custom spin lock implementation
 in the form of a lock abstractionUsed to protect shared resource operations with extremely short execution time (much shorter than the thread context switching time), such as real-time updating of order books, capturing market data snapshots, and rapid calculation of trading signals.
 
@@ -13756,6 +13915,35 @@ struct IdPool {
 };
 ```
 
+**Store a small-integer set as a bitmap, and find the next bit that is 1 from the current index**
+
+When element numbers fall between 0 and nbits minus 1, store the set as a bitmap. Testing whether a number is in the set checks the corresponding bit. Iteration starts at the current index, finds the next bit that is 1, and skips runs of zeros, instead of testing membership at every index. After the bit is found, the caller increments the index by 1 and continues the search. A bitmap with few bits stays inside the object.
+
+```cpp
+#include <cstdint>
+
+struct LiveBits {
+    uint64_t w[64]{};
+    uint32_t nbits{0};
+
+    void set(uint32_t i) {
+        if (i < nbits) w[i >> 6] |= 1ull << (i & 63u);
+    }
+
+    bool next_set(uint32_t& i) const {
+        while (i < nbits) {
+            uint64_t x = w[i >> 6] >> (i & 63u);
+            if (x) {
+                i += static_cast<uint32_t>(__builtin_ctzll(x));
+                return i < nbits;
+            }
+            i = (i + 64u) & ~63u;
+        }
+        return false;
+    }
+};
+```
+
 
 ### 27. C++20 coroutine scheduling framework
 [https://zplutor.github.io/2022/03/25/cpp-coroutine-beginner/](https://zplutor.github.io/2022/03/25/cpp-coroutine-beginner/)
@@ -14609,6 +14797,52 @@ Compared to built-in arrays, span is more convenient to use because it acts more
 
 In terms of data members (pointers and sizes) and member functions,`std::string_view`and`std::span`Very similar. But there are differences:`std::span`The memory pointed to is mutable, while`std::string_view`Always points to constant memory.`std::string_view`Also contains string-specific functions such as`hash()`and`substr()`. Finally, in`std::span`None`compare()`function, so it is not possible to directly`std::span`Use comparison operators on objects.
 
+**When the callee does not keep the incoming data, take a view type as the argument, and let the caller pass values it has already computed**
+
+When a function does not keep the incoming data, take `std::string_view` or `std::span` as the argument. The caller can pass a `std::vector`, a stack array, or a short container that stores elements inside the object, and the callee does not copy the data. A frequently called function receives a timestamp the caller has already read, or a temporary buffer the caller owns, so the lower-level function does not read the clock again and does not allocate another temporary object.
+
+A hot-path function that does not need detailed error text on success returns an integer or a boolean. A status object that stores an error string still has to be constructed and destroyed on the success path. An accessor called for every element does not construct that status object on the success path.
+
+```cpp
+#include <cstdint>
+#include <span>
+#include <string_view>
+
+bool all_ids_known(std::span<const uint32_t> ids, uint32_t max_id) {
+    for (uint32_t id : ids) {
+        if (id > max_id) return false;
+    }
+    return true;
+}
+
+struct StampRec {
+    uint32_t kind;
+    int64_t t_ns;
+};
+
+void record_stamp(StampRec& rec, uint32_t kind, int64_t now_ns) {
+    rec.kind = kind;
+    rec.t_ns = now_ns;
+}
+
+int64_t round_up_pow2(int64_t bytes, int64_t align) {
+    return (bytes + (align - 1)) & ~(align - 1);
+}
+
+bool parse_u32(std::string_view s, uint32_t& out) {
+    if (s.empty()) return false;
+    uint32_t v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        uint32_t d = static_cast<uint32_t>(c - '0');
+        if (v > (0xffffffffu - d) / 10u) return false;
+        v = v * 10u + d;
+    }
+    out = v;
+    return true;
+}
+```
+
 
 ### 30. C++ bounds checking optimization technology
 **1. Basic bounds checking**
@@ -15135,6 +15369,55 @@ void record_with_gap(TailFix& t, int64_t now_ns, int64_t value_ns, void (*emit)(
     for (int64_t miss = t.expect_ns; miss < late; miss += t.expect_ns)
         emit(miss);
     t.last_ns = now_ns;
+}
+```
+
+**Estimate order of magnitude from the cost of low-level operations while writing code**
+
+Count expensive operations first, including disk seeks, network round trips, and bytes transferred. Multiply each count by the rough cost of that operation, then add the results to get resource use. When the system has concurrency, some operation times overlap, and latency needs a separate estimate that accounts for the overlap. Test code is judged mainly by how the time complexity of algorithms and data structures grows with input size; tests that run too long lengthen the development cycle. Application code is split into initialization paths and hot paths that run on every request. Library code is called by many programs, and at the time of writing it is often unknown whether the code will later run on a hot path. Changing a short container so that it stores elements inside the object does not add cross-module complexity, and the code already has lower overhead if it later runs on a hot path.
+
+| Operation | Rough cost |
+| --- | --- |
+| L1 cache reference | 0.5 ns |
+| L2 cache reference | 3 ns |
+| Branch mispredict | 5 ns |
+| Uncontended mutex lock and unlock | 15 ns |
+| Main memory reference | 50 ns |
+| Compress 1 KiB with Snappy | 1,000 ns |
+| Read 4 KiB from SSD | 20,000 ns |
+| Round trip within the same datacenter | 50,000 ns |
+| Read 1 MiB sequentially from memory | 64,000 ns |
+| Read 1 MiB over a 100 Gbps network | 100,000 ns |
+| Read 1 MiB from SSD | 1,000,000 ns |
+| Disk seek | 5,000,000 ns |
+| Read 1 MiB sequentially from disk | 10,000,000 ns |
+| Send a packet from California to the Netherlands and back | 150,000,000 ns |
+
+Quicksort of one billion 4-byte integers occupies 4 GiB. At about 16 GB/s of memory bandwidth per core, one pass takes about 0.25 s. N is about 2^30, so there are about 30 passes and memory transfer costs about 7.5 s. The compare count is about N times log₂ N, or about 30 billion. If half of the compares mispredict, at 5 ns each, mispredicts cost about 75 s. The two terms sum to about 82.5 s. A 32 MiB L3 holds 2^23 integers, so the last 22 passes can stay in L3 and memory transfer falls to about 2.5 s. Under this estimate, most of the time comes from branch mispredicts.
+
+When a CPU profile has no single hotspot, twenty separate improvements of about 1% each still produce a clear gain, provided the microbenchmark measurements are stable. A loop near the top of the call stack can process a whole batch of input at once and drop checks that used to run for each edge. Replace a general implementation with a specialized path that handles only the current case, for example a prefix compare instead of a regular expression. An allocation profile shows the path that allocates most often. In a long-running process, each new allocation often lands on a new cache line, so fewer allocations also reduce cache misses. A hardware-counter profile finds functions with a high cache-miss rate. Lock contention can lower the measured CPU usage, so the program looks compute-bound while time is spent waiting on locks.
+
+Widely used APIs should not gain features casually. Many standard containers guarantee that iterators stay valid after insertion, which increases allocations in common implementations even though many callers do not need pointers or iterators to remain valid after insertion. Keep performance changes inside the module and keep the public interface small.
+
+```cpp
+#include <cstdint>
+
+struct OpCost {
+    int64_t count;
+    int64_t ns_each;
+};
+
+int64_t estimate_ns(const OpCost* ops, int n) {
+    int64_t sum = 0;
+    for (int i = 0; i < n; ++i) sum += ops[i].count * ops[i].ns_each;
+    return sum;
+}
+
+int64_t qsort_1e9_i32_ns() {
+    const int64_t passes = 30;
+    const int64_t mem_ns = passes * 250000000;
+    const int64_t miss = 15000000000LL * 5;
+    return mem_ns + miss;
 }
 ```
 
@@ -17362,6 +17645,56 @@ struct QuadTab {
         }
         return -1;
     }
+};
+```
+
+**Use an array when keys are small integers, store short sequences inside the object, and keep several entries in one ordered node**
+
+A short vector keeps a few elements inside the object. While the element count stays within a preset inline capacity, it does not allocate heap storage. When each element is large, the inline store is large as well, and a short vector kept inside the object is a poor fit. Instruction records that usually hold two or three elements use an inline capacity of 2. When the element count does not exceed the range of a 32-bit integer, the vector length and capacity use 32-bit integers, and each live instance occupies 8 to 16 fewer bytes.
+
+An open-addressing hash table stores several entries in contiguous slots and compares a group of control bytes with one vector instruction. An ordered tree stores several entries per node, uses fewer child pointers, and keeps keys in one node contiguous. An ordered set with few elements starts as a fixed array and switches to a tree after the array is full. A doubly linked list stores the previous and next pointers inside the element. A separately allocated list node on the heap still has to point at the element; storing the pointers inside the element saves one indirection and one block of node memory.
+
+When building a heap, sift the whole array from the bottom upward; the time complexity is O(N). Inserting one element at a time and restoring the heap property after each insert has time complexity O(N log N). An interval map has lookup complexity O(log N). If each block records the length of the previous block, the previous block can be found from the current block; a hash table keyed by the block start address then gives O(1) lookup.
+
+```cpp
+#include <cstdint>
+#include <cstring>
+
+template <typename T, int N>
+struct TinySeq {
+    T v[N];
+    int n{0};
+
+    bool push(const T& x) {
+        if (n >= N) return false;
+        v[n++] = x;
+        return true;
+    }
+};
+
+void heap_sift(int64_t* a, int n, int i) {
+    for (;;) {
+        int l = i * 2 + 1;
+        int r = l + 1;
+        int m = i;
+        if (l < n && a[l] > a[m]) m = l;
+        if (r < n && a[r] > a[m]) m = r;
+        if (m == i) return;
+        int64_t t = a[i];
+        a[i] = a[m];
+        a[m] = t;
+        i = m;
+    }
+}
+
+void heap_build(int64_t* a, int n) {
+    for (int i = n / 2 - 1; i >= 0; --i) heap_sift(a, n, i);
+}
+
+struct BlockEnt {
+    int64_t len;
+    int64_t prev_len;
+    uint8_t free;
 };
 ```
 
@@ -20259,6 +20592,48 @@ Disassembly analysis of target files
 | Linux platform | n.a. | __unix__，__linux__ | __unix__，__linux__ | __unix__，__linux__ | __unix__，__linux__ |
 | x86 platform | _M_IX86 | _M_IX86 |  |  |  |
 | x86-64 platform | _M_IX86 and _WIN64 | _M_X64 | _M_X64 |  |  |
+
+**Record hot-path statistics on a sample, and read the log flag once outside the loop**
+
+Statistics help explain system behavior, and the cost of collecting those statistics also belongs on the hot-path budget. Counters with no use on the hot path can be removed. Statistics that must stay are recorded for a sample of requests or packets. A sampling test checks whether a sequence number modulo a power of two is zero, and a bitwise AND can replace the division. Reading thread CPU time is slower than reading wall-clock time, so thread CPU time is read only for sampled events. The wall-clock start is taken after that slower read, so the sampling cost itself is not charged to the measured interval.
+
+Even when the current log level would print nothing, a verbose-log test on the hot path still does at least one memory load and one compare, and it can block compiler optimizations. Drop that logging from the hot path. When a debug switch must remain, read whether it is enabled once before entering nested loops, and test only that local boolean inside the loops.
+
+After several layers of wrapping, the compiler can make only conservative assumptions. Performance-critical functions make fewer calls, move the slow path into a separate function, and enter that function from the end of the hot path. Before a hot loop starts, copy a small amount of data into local variables so the compiler can more easily confirm that those locals do not share memory with other pointers, which makes auto-vectorization and register allocation easier. Compare against a disassembly annotated with timing data to confirm that the compiler emitted the expected code. Hand-write these rewrites only after a profile shows a problem there.
+
+```cpp
+#include <cstdint>
+
+bool sample_1_in_32(uint32_t seq) {
+    return (seq & 31u) == 0;
+}
+
+struct SampleWin {
+    int64_t wall0{0};
+    int64_t cpu0{0};
+    bool sampled{false};
+
+    void begin(uint32_t seq, int64_t wall_ns, int64_t cpu_ns) {
+        sampled = sample_1_in_32(seq);
+        cpu0 = sampled ? cpu_ns : 0;
+        wall0 = wall_ns;
+    }
+};
+
+void scan_with_flag(const int* a, int n, bool trace, void (*on_hit)(int)) {
+    for (int i = 0; i < n; ++i) {
+        if (trace) on_hit(a[i]);
+    }
+}
+
+int64_t sum_local(const int64_t* p, int n) {
+    const int64_t* q = p;
+    int m = n;
+    int64_t s = 0;
+    for (int i = 0; i < m; ++i) s += q[i];
+    return s;
+}
+```
 
 
 #### Static linking and dynamic linking
@@ -32234,6 +32609,100 @@ struct L1Parser {
         return {at_boundary() ? Step::full : Step::more, used};
     }
 };
+```
+
+**Encode four stop-bit integers as one group, with one header byte recording the four lengths**
+
+Each stop-bit integer carries its own end bit, and decoding advances one byte at a time. When four unsigned integers are encoded as a group, a header byte is written first. Each 2-bit field in the header gives the byte count of one integer, from 1 to 4. After the header, the little-endian bytes of the four integers follow in order. One group occupies 5 to 17 bytes. Decoding reads the header, extracts the four lengths from the header, and then reads each integer according to its length. Decoding four integers as a group takes about one third of the time of decoding four separate stop-bit integers. Fixed-width integers whose bit width is known at compile time can also be written four at a time into a bit stream. An even bit width keeps the stream byte-aligned; an odd bit width keeps it nibble-aligned.
+
+```cpp
+#include <cstdint>
+#include <cstring>
+
+size_t group4_need(uint8_t tag) {
+    size_t n = 1;
+    for (int i = 0; i < 4; ++i) n += static_cast<size_t>(((tag >> (2 * i)) & 3u) + 1u);
+    return n;
+}
+
+size_t decode_group4(const uint8_t* p, size_t left, uint32_t out[4]) {
+    if (left < 1) return 0;
+    uint8_t tag = p[0];
+    size_t need = group4_need(tag);
+    if (left < need) return 0;
+    const uint8_t* q = p + 1;
+    for (int i = 0; i < 4; ++i) {
+        unsigned len = ((tag >> (2 * i)) & 3u) + 1u;
+        uint32_t v = 0;
+        if (len == 4) {
+            std::memcpy(&v, q, 4);
+        } else {
+            for (unsigned b = 0; b < len; ++b)
+                v |= uint32_t(q[b]) << (8u * b);
+        }
+        out[i] = v;
+        q += len;
+    }
+    return need;
+}
+
+size_t encode_group4(const uint32_t in[4], uint8_t* dst, size_t cap) {
+    uint8_t tag = 0;
+    unsigned len[4];
+    size_t need = 1;
+    for (int i = 0; i < 4; ++i) {
+        uint32_t v = in[i];
+        unsigned n = 1;
+        if (v > 0xffu) n = 2;
+        if (v > 0xffffu) n = 3;
+        if (v > 0xffffffu) n = 4;
+        len[i] = n;
+        tag = static_cast<uint8_t>(tag | ((n - 1u) << (2 * i)));
+        need += n;
+    }
+    if (cap < need) return 0;
+    dst[0] = tag;
+    uint8_t* q = dst + 1;
+    for (int i = 0; i < 4; ++i) {
+        uint32_t v = in[i];
+        for (unsigned b = 0; b < len[i]; ++b) {
+            *q++ = static_cast<uint8_t>(v & 0xffu);
+            v >>= 8;
+        }
+    }
+    return need;
+}
+```
+
+**Use tagged messages only when serialization is required, and keep hot-path computation on fixed-layout structs**
+
+Messages with field numbers and length prefixes suit disk storage and cross-process transport. Filling such a message with 1000 points and then summing the Y coordinates takes about twenty times as long as the same sum on an array of structs. When the data is never serialized, store it in ordinary structs. Nesting another submessage adds memory allocations, function calls, cache misses, and transferred bytes; fields that belong on the outer message stay on the outer message.
+
+A tag for field numbers 1 to 15 occupies 1 byte; a tag for field numbers 16 to 2047 occupies 2 bytes. Frequently present fields use smaller field numbers, and a few smaller numbers are reserved for later fields. Smaller non-negative integers occupy fewer bytes as varints. Values that are often negative are written as zigzag-encoded signed varints. Larger integers such as hashes use fixed 32-bit or 64-bit encoding, which takes less work to encode and decode. Repeated numeric fields are written packed: the length of the whole payload comes first, then the values in sequence, so parsing does not read a tag for each element. When the element width is fixed, the parser can compute the final length when parsing starts.
+
+Binary data and large fields use a byte string; text uses a string type that may need character-encoding validation. Parsing can make a large field point into the input buffer, and the input buffer must remain valid until the parse result is no longer used. A large number of live message objects often occupy about five times the transferred byte count; they can be kept as serialized bytes. When only a few fields of a large message are needed, define a message type that contains only those fields and parse into that type, skipping the rest as unknown fields. Map fields in a message become repeated key-value messages. After a protocol file is referenced, the linker adds every message in that file to the program, so each file stays short.
+
+```cpp
+#include <cstdint>
+
+uint32_t tag_bytes(uint32_t field) {
+    return field <= 15u ? 1u : 2u;
+}
+
+uint32_t zigzag32(int32_t v) {
+    return (static_cast<uint32_t>(v) << 1) ^ static_cast<uint32_t>(v >> 31);
+}
+
+struct PxQty {
+    int64_t px;
+    int32_t qty;
+};
+
+int64_t sum_qty(const PxQty* a, int n) {
+    int64_t s = 0;
+    for (int i = 0; i < n; ++i) s += a[i].qty;
+    return s;
+}
 ```
 
 

@@ -4048,6 +4048,34 @@ inline相关内容
 
 **更注意always_inline和noline的使用**
 
+**广泛内联的检查只在快路径做比较，错误文本放到独立函数**
+
+被大量调用的检查宏，快路径只比较两个值，或只判断状态是否成功。错误信息的格式化和失败日志放在不内联的函数中。进程即将因该失败退出时，不必析构为错误信息分配的字符串。每个调用点因此少几十到一百多字节代码，二进制体积和指令缓存占用一起下降。
+
+模板参数只用来在两个常量字符串之间做选择时，改成普通的运行期参数，实例化次数大约减半。与元素类型无关的哈希表操作放到不内联的函数中，慢路径移出头文件。启动阶段连续插入大量映射项时，改成一次批量插入，避免每个插入点各自展开一份插入代码。函数很长、内联后没有测得加速时，把头文件中的定义移到实现文件。
+
+```cpp
+#include <cstdint>
+
+bool check_ge(int a, int b) {
+    return a >= b;
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void check_ge_fail(int a, int b);
+
+inline void require_ge(int a, int b) {
+    if (check_ge(a, b)) return;
+    check_ge_fail(a, b);
+}
+
+int pick_name(bool split) {
+    return split ? 1 : 0;
+}
+```
+
 
 **内联汇编**
 
@@ -6197,6 +6225,42 @@ struct TightQuote {
 
 static_assert(sizeof(LooseQuote) == 48);
 static_assert(sizeof(TightQuote) == 32);
+```
+
+**指针改成 32 位下标，枚举用更窄的底层类型**
+
+64 位机器上每个指针占 8 字节。结构中保存多个指针时，改为保存连续数组中的整数下标。元素个数不超过 32 位整数能表示的范围时，下标用 4 字节，全部元素连续存放，缓存局部性更好。未指定底层类型的枚举通常占 4 字节；取值范围允许时，写成 `enum class Side : uint8_t`，每个枚举值占 1 字节。经常一起读取的字段放在相邻位置。只读的热字段与经常写入的字段分开存放，写入可变字段时，附近的只读字段较少被挤出缓存。冷字段放到结构末尾、单独的数组，或通过一次额外的指针访问。
+
+映射的键是小整数或枚举时，用数组按下标取值，不再使用哈希表。集合元素是小整数时，用位图表示成员关系。求并集用按位或，求交集用按位与。位数较少的位图放在对象内部，不再另行分配存储。
+
+内层键较短时，两层嵌套映射可以改成一层映射，键由两个字段组成。第一层键是长字符串、并且同一个字符串大约对应一千个子键时，拆成两层：第一层按该字符串索引，第二层只保存这一字符串下的子键。长字符串只保存一份；连续访问同一字符串下的多个子键时，缓存占用更小。
+
+```cpp
+#include <cstdint>
+
+enum class Side : uint8_t { buy = 1, sell = 2 };
+
+struct PayHz {
+    int32_t hz[128]{};
+};
+
+int32_t clock_hz(const PayHz& t, uint8_t payload_type) {
+    return payload_type < 128 ? t.hz[payload_type] : 0;
+}
+
+struct ZoneBits {
+    uint64_t w[4]{};
+    bool has(uint32_t z) const {
+        return z < 256u && ((w[z >> 6] >> (z & 63u)) & 1ull);
+    }
+    void add(uint32_t z) {
+        if (z < 256u) w[z >> 6] |= 1ull << (z & 63u);
+    }
+};
+
+struct SlotRef {
+    uint32_t ix;
+};
 ```
 
 **AoS 视图 + SoA 存储**
@@ -8369,6 +8433,60 @@ for (int i = 1; i < N; i++) {
 2. **核心变换**：对嵌套循环执行交换/合并，对复杂循环执行分裂，对大规模数据执行分块，构建适配并行硬件的循环结构；
 3. **硬件适配**：根据 CPU/GPU 的 SIMD 宽度调整展开因子与分块大小，确保硬件资源充分利用；
 4. **边缘处理**：用循环剥离处理剩余数据，用哨兵技术消除边界判断，避免并行效率被边缘逻辑拖累。
+
+**循环内的临时容器提到循环外复用，已知长度时一次预留**
+
+循环内部声明的容器，或带堆缓冲的对象，每一轮都会构造、析构，并可能扩容。编译器通常不能自行把这类声明移到循环外。把对象放在循环外，每一轮先清空再写入，已经分配的存储可以重复使用。字符串、向量一类容器会扩展到历史上写入过的最大长度；长期运行后，按固定间隔重新构造这些容器，可以收回过大的容量。
+
+长度事先已知时，先调用一次 `reserve` 或 `resize`，再按下标写入，避免反复 `push_back` 引起扩容。每次只把容量增加 1，总代价是平方级。元素构造开销大时，先 `reserve`，再 `emplace_back`。先 `resize` 再赋值，会先默认构造一遍，构造次数变成两倍。
+
+不要求相等元素保持原有相对顺序时，使用 `std::sort`。部分实现中的 `std::stable_sort` 会再申请一块临时缓冲，并做额外拷贝。排序体积较大的对象时，先排序下标数组，再按下标访问原对象，避免反复移动大对象。数据允许移动时使用移动。临时查找表保存输入对象的下标或指针，不复制整份嵌套记录。
+
+扫描 ASCII 时，先按每 8 个字节检查最高位。剩余不足 8 字节时，再逐字节跳过 ASCII。整段都是 ASCII、且长度不是 8 的倍数时，不必进入更慢的通用扫描。
+
+```cpp
+#include <cstdint>
+#include <cstring>
+
+struct LoopScratch {
+    char buf[256];
+    int n{0};
+
+    void clear() { n = 0; }
+
+    bool append(const char* p, int k) {
+        if (k < 0 || n + k > 256) return false;
+        std::memcpy(buf + n, p, static_cast<size_t>(k));
+        n += k;
+        return true;
+    }
+};
+
+int skip_ascii(const char* p, int n) {
+    int i = 0;
+    while (i + 8 <= n) {
+        uint32_t a = 0, b = 0;
+        std::memcpy(&a, p + i, 4);
+        std::memcpy(&b, p + i + 4, 4);
+        if (((a | b) & 0x80808080u) != 0) break;
+        i += 8;
+    }
+    while (i < n && static_cast<unsigned char>(p[i]) < 0x80u) ++i;
+    return i;
+}
+
+void sort_ix(uint32_t* ix, int n, const int64_t* key) {
+    for (int i = 1; i < n; ++i) {
+        uint32_t v = ix[i];
+        int j = i;
+        while (j > 0 && key[ix[j - 1]] > key[v]) {
+            ix[j] = ix[j - 1];
+            --j;
+        }
+        ix[j] = v;
+    }
+}
+```
 
 
 ### 17. 指针访存优化
@@ -12482,6 +12600,47 @@ public:
 };
 ```
 
+**调用方已经在外部同步时，类型内部不再加锁，一批操作只获取一次锁**
+
+类型的同步方式有两种。由调用方在外部加锁的类型，内部不再加锁；在类型内部加锁的类型，可以在多线程下直接调用。多数通用类型由调用方在外部加锁，不需要多线程同步的调用方不必承担内部加锁的开销。一种类型的典型用法本身就需要同步时，把锁放进类型内部，以后可以改成分片加锁，调用方代码保持不变。
+
+热路径避免过细的加锁。释放一整棵节点树时，在入口获取一次锁，遍历过程中不再反复加锁和解锁。下面的示例在单线程内一次走完整棵树并归还节点；多线程调用时，由调用方在入口持有锁。一批删除或一批查找不增加锁竞争时，在同一次持锁期间完成。临界区内不发起远程调用，不访问文件，不做耗时长的计算。析构开销大的局部对象若在解锁之前析构，会延长持锁时间。加锁规则允许时，把这类对象声明在加锁语句之前，使析构发生在解锁之后。
+
+一把锁保护的结构争用很高，并且各分片之间没有必须一起维护的约束时，拆成多把锁，用键的哈希值选择分片。输入字节数与输出字节数之和低于约 16 KiB 时，在当前线程直接完成转换，避免把任务投递到线程池引起上下文切换。并行任务按批次划分，不为单个元素单独启动并行。可用 CPU 不足，或内存带宽已经饱和时，并行可能没有收益。
+
+```cpp
+#include <cstdint>
+
+struct NodePool {
+    uint32_t next[64];
+    uint32_t head{0};
+    uint32_t n{0};
+
+    void release_tree(uint32_t root) {
+        uint32_t stack[64];
+        int sp = 0;
+        if (root < n) stack[sp++] = root;
+        while (sp) {
+            uint32_t u = stack[--sp];
+            uint32_t c = next[u];
+            next[u] = head;
+            head = u;
+            if (c < n && sp < 64) stack[sp++] = c;
+        }
+    }
+};
+
+constexpr int kInlineBytes = 16384;
+
+bool cast_inline(int n, int tin, int tout) {
+    return n * (tin + tout) < kInlineBytes;
+}
+
+uint32_t shard_of(uint32_t h, uint32_t nshard) {
+    return h & (nshard - 1u);
+}
+```
+
 ### 25. 自定义自旋锁实现
 以锁的抽象方式用于保护执行时间极短（远短于线程上下文切换耗时）的共享资源操作，如订单簿实时更新、行情数据快照抓取、交易信号快速计算等场景。
 
@@ -13722,6 +13881,35 @@ struct IdPool {
 };
 ```
 
+**小整数集合用位图保存，从当前下标查找下一个值为 1 的位**
+
+元素编号落在 0 到 nbits 减 1 之间时，集合用位图保存。判断某个编号是否在集合中，只检查对应位。遍历从当前下标开始，找到下一个值为 1 的位，跳过连续的 0，不必对每个下标单独判断成员。找到该位后，调用方把下标加 1，再继续查找。位数较少的位图放在对象内部。
+
+```cpp
+#include <cstdint>
+
+struct LiveBits {
+    uint64_t w[64]{};
+    uint32_t nbits{0};
+
+    void set(uint32_t i) {
+        if (i < nbits) w[i >> 6] |= 1ull << (i & 63u);
+    }
+
+    bool next_set(uint32_t& i) const {
+        while (i < nbits) {
+            uint64_t x = w[i >> 6] >> (i & 63u);
+            if (x) {
+                i += static_cast<uint32_t>(__builtin_ctzll(x));
+                return i < nbits;
+            }
+            i = (i + 64u) & ~63u;
+        }
+        return false;
+    }
+};
+```
+
 
 ### 27. C++20协程调度框架
 [https://zplutor.github.io/2022/03/25/cpp-coroutine-beginner/](https://zplutor.github.io/2022/03/25/cpp-coroutine-beginner/)
@@ -14576,6 +14764,52 @@ f3(v);          // OK!
 
 在数据成员（指针和大小）和成员函数方面，`std::string_view`和`std::span`之间很相似。但也有区别：`std::span`指向的内存是可变的，而`std::string_view`总是指向常量内存。`std::string_view`还包含特定于字符串的函数，如`hash()`和`substr()`。最后，在`std::span`中没有`compare()`函数，因此不可能直接在`std::span`对象上使用比较运算符。
 
+**被调用函数不保存传入的数据时，参数使用视图类型，调用方传入已经算好的值**
+
+被调用函数不保存传入的数据时，参数使用 `std::string_view` 或 `std::span`。调用方可以传入 `std::vector`、栈上数组或把元素放在对象内部的短容器，被调用函数不再复制一份数据。频繁调用的函数由上层传入已经读取的时间戳，或传入调用方持有的临时缓冲，底层函数不必再次读取时钟，也不必再次申请临时对象。
+
+热路径函数在成功时不需要返回详细错误信息，返回整数或布尔值。保存错误字符串的状态对象，在成功路径上也要构造和析构。对每个元素都会调用的访问函数，成功路径不构造这类状态对象。
+
+```cpp
+#include <cstdint>
+#include <span>
+#include <string_view>
+
+bool all_ids_known(std::span<const uint32_t> ids, uint32_t max_id) {
+    for (uint32_t id : ids) {
+        if (id > max_id) return false;
+    }
+    return true;
+}
+
+struct StampRec {
+    uint32_t kind;
+    int64_t t_ns;
+};
+
+void record_stamp(StampRec& rec, uint32_t kind, int64_t now_ns) {
+    rec.kind = kind;
+    rec.t_ns = now_ns;
+}
+
+int64_t round_up_pow2(int64_t bytes, int64_t align) {
+    return (bytes + (align - 1)) & ~(align - 1);
+}
+
+bool parse_u32(std::string_view s, uint32_t& out) {
+    if (s.empty()) return false;
+    uint32_t v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        uint32_t d = static_cast<uint32_t>(c - '0');
+        if (v > (0xffffffffu - d) / 10u) return false;
+        v = v * 10u + d;
+    }
+    out = v;
+    return true;
+}
+```
+
 
 ### 30. C++边界检查优化技术
 **1. 基本边界检查**
@@ -15103,6 +15337,55 @@ void record_with_gap(TailFix& t, int64_t now_ns, int64_t value_ns, void (*emit)(
     for (int64_t miss = t.expect_ns; miss < late; miss += t.expect_ns)
         emit(miss);
     t.last_ns = now_ns;
+}
+```
+
+**写代码时用低层操作的耗时做数量级估算**
+
+估算时先统计各类高开销操作的次数，包括磁盘寻道、网络往返和传输字节数。各类次数分别乘以该操作的大致耗时，再把结果相加，得到这次工作的资源开销。系统存在并发时，部分操作的耗时会重叠，延迟需要按重叠关系另行估算。测试代码主要检查算法和数据结构的时间复杂度随输入规模如何增长；测试运行时间过长会延长开发周期。应用代码先区分初始化路径，以及每条请求都会执行的热路径。库代码会被许多程序调用，编写时往往还不知道它以后是否会进入热路径；把短容器改成在对象内部保存元素，不会增加跨模块的复杂度，这段代码以后进入热路径时，开销已经较低。
+
+| 操作 | 大致耗时 |
+| --- | --- |
+| L1 缓存访问 | 0.5 ns |
+| L2 缓存访问 | 3 ns |
+| 分支预测失败 | 5 ns |
+| 无竞争的互斥锁加锁和解锁 | 15 ns |
+| 主存访问 | 50 ns |
+| 用 Snappy 压缩 1 KiB | 1,000 ns |
+| 从 SSD 读 4 KiB | 20,000 ns |
+| 同一数据中心内往返 | 50,000 ns |
+| 从内存顺序读 1 MiB | 64,000 ns |
+| 经 100 Gbps 网络读 1 MiB | 100,000 ns |
+| 从 SSD 读 1 MiB | 1,000,000 ns |
+| 磁盘寻道 | 5,000,000 ns |
+| 从磁盘顺序读 1 MiB | 10,000,000 ns |
+| 数据包从加州到荷兰再回到加州 | 150,000,000 ns |
+
+对 10 亿个 4 字节整数做快速排序，数组占 4 GiB。按每核约 16 GB/s 的内存带宽，一遍扫描约 0.25 秒。N 约为 2^30，大约扫描 30 遍，内存传输约 7.5 秒。比较次数约为 N 乘以 log₂ N，约 300 亿次。假定一半比较引起分支预测失败，每次 5 ns，预测失败约 75 秒。两项合计约 82.5 秒。32 MiB 的 L3 可放下 2^23 个整数，后 22 遍可在 L3 内完成，内存传输降到约 2.5 秒。按上面的估算，耗时主要来自分支预测失败。
+
+CPU 性能分析结果中没有单一热点时，二十处各自约 1% 的改进合计仍有明显收益，前提是微基准的测量结果稳定。靠近调用栈顶部的循环，可以改成一次处理整批输入，去掉对每条边重复执行的检查。当前场景只用到少量功能的通用实现，换成只处理当前场景的专用路径，例如用前缀比较代替正则匹配。分配分析结果指出分配次数最多的路径。长时间运行的进程里，每次新分配往往落到新的缓存行，减少分配次数会同时降低缓存未命中。硬件性能计数器分析结果用来找出缓存未命中率高的函数。锁竞争会压低测到的 CPU 占用率，看起来像计算变慢，实际时间耗在等待锁上。
+
+广泛使用的接口不宜轻易增加特性。许多标准容器保证插入后迭代器仍然有效，常见实现会因此增加分配次数，而大量调用方并不需要指针或迭代器在插入后保持有效。性能改进尽量放在模块内部完成，公共接口保持精简。
+
+```cpp
+#include <cstdint>
+
+struct OpCost {
+    int64_t count;
+    int64_t ns_each;
+};
+
+int64_t estimate_ns(const OpCost* ops, int n) {
+    int64_t sum = 0;
+    for (int i = 0; i < n; ++i) sum += ops[i].count * ops[i].ns_each;
+    return sum;
+}
+
+int64_t qsort_1e9_i32_ns() {
+    const int64_t passes = 30;
+    const int64_t mem_ns = passes * 250000000;
+    const int64_t miss = 15000000000LL * 5;
+    return mem_ns + miss;
 }
 ```
 
@@ -17333,6 +17616,56 @@ struct QuadTab {
         }
         return -1;
     }
+};
+```
+
+**键是小整数时用数组保存，短序列把元素放在对象内部，有序结构在一个节点中存放多项**
+
+短向量把少量元素放在对象内部。元素个数不超过预先设定的内联容量时，不向堆申请存储。单个元素很大时，内联存储区也会很大，这时不宜把短向量放在对象内部。指令记录的长度经常只有两三个元素，内联容量取 2。元素个数不超过 32 位整数能表示的范围时，向量的长度和容量使用 32 位整数，每个存活实例少占用 8 到 16 字节。
+
+开放寻址哈希表把多项放在连续的槽中，用一条向量指令比较一组控制字节。有序树的每个节点存放多项，子节点指针更少，同一节点内的键连续存放。元素很少的有序集合先用定长数组保存，数组满后再改用树。双向链表把前驱指针和后继指针放在元素内部。堆上单独分配的链表节点还要再指向元素；把指针放进元素内部，少一次间接访问，也少一块节点内存。
+
+建立堆时，对整段数组做从下向上的下沉调整，时间复杂度是 O(N)。逐个插入元素，并在每次插入后恢复堆的性质，时间复杂度是 O(N log N)。区间映射的查找复杂度是 O(log N)。若每个块记录前一块的长度，就可以从当前块找到前一块，这时用哈希表按块起始地址查找，复杂度是 O(1)。
+
+```cpp
+#include <cstdint>
+#include <cstring>
+
+template <typename T, int N>
+struct TinySeq {
+    T v[N];
+    int n{0};
+
+    bool push(const T& x) {
+        if (n >= N) return false;
+        v[n++] = x;
+        return true;
+    }
+};
+
+void heap_sift(int64_t* a, int n, int i) {
+    for (;;) {
+        int l = i * 2 + 1;
+        int r = l + 1;
+        int m = i;
+        if (l < n && a[l] > a[m]) m = l;
+        if (r < n && a[r] > a[m]) m = r;
+        if (m == i) return;
+        int64_t t = a[i];
+        a[i] = a[m];
+        a[m] = t;
+        i = m;
+    }
+}
+
+void heap_build(int64_t* a, int n) {
+    for (int i = n / 2 - 1; i >= 0; --i) heap_sift(a, n, i);
+}
+
+struct BlockEnt {
+    int64_t len;
+    int64_t prev_len;
+    uint8_t free;
 };
 ```
 
@@ -20230,6 +20563,48 @@ Intel 编译器的源代码注释选项（`/FAs` 或 `-fsource-asm`）会禁用�
 | Linux平台 | n.a. | __unix__，__linux__ | __unix__，__linux__ | __unix__，__linux__ | __unix__，__linux__ |
 | x86平台 | _M_IX86 | _M_IX86 | | | |
 | x86-64平台 | _M_IX86 and _WIN64 | _M_X64 | _M_X64 | | |
+
+**热路径上的统计按样本记录，日志开关在循环外读取一次**
+
+统计信息有助于理解系统行为，收集这些统计的开销也要算进热路径。热路径上没有使用价值的计数可以去掉。需要保留的统计，对请求或报文按比例抽样后记录。抽样时检查序号对 2 的整数次幂取余是否为 0，可以用按位与代替除法。读取线程占用的 CPU 时间，比读取墙上时钟更慢，因此只在被抽中的样本上读取线程 CPU 时间。墙上时钟的起点放在这次较慢的读取之后，避免把抽样本身的耗时计入被测区间。
+
+即使当前日志级别不会输出内容，热路径上的详细日志判断仍然至少包含一次内存读取和一次比较，并且可能阻止编译器优化。热路径去掉这类日志。必须保留调试开关时，进入嵌套循环之前读取一次开关是否打开，循环内部只检查这个局部布尔值。
+
+编译器经过多层封装后，只能做保守假设。性能关键函数减少函数调用，把慢路径放到单独的函数中，热路径在结束时转入该函数。热循环开始前，把少量数据复制到局部变量，编译器更容易确认这些局部变量不会与其他指针指向同一块内存，自动向量化和寄存器分配因此更容易完成。对照附带耗时数据的反汇编，确认编译器生成的代码是否符合预期。只有性能分析显示该处存在问题时，再手写上述改写。
+
+```cpp
+#include <cstdint>
+
+bool sample_1_in_32(uint32_t seq) {
+    return (seq & 31u) == 0;
+}
+
+struct SampleWin {
+    int64_t wall0{0};
+    int64_t cpu0{0};
+    bool sampled{false};
+
+    void begin(uint32_t seq, int64_t wall_ns, int64_t cpu_ns) {
+        sampled = sample_1_in_32(seq);
+        cpu0 = sampled ? cpu_ns : 0;
+        wall0 = wall_ns;
+    }
+};
+
+void scan_with_flag(const int* a, int n, bool trace, void (*on_hit)(int)) {
+    for (int i = 0; i < n; ++i) {
+        if (trace) on_hit(a[i]);
+    }
+}
+
+int64_t sum_local(const int64_t* p, int n) {
+    const int64_t* q = p;
+    int m = n;
+    int64_t s = 0;
+    for (int i = 0; i < m; ++i) s += q[i];
+    return s;
+}
+```
 
 
 #### 静态链接与动态链接
@@ -32231,6 +32606,100 @@ struct L1Parser {
         return {at_boundary() ? Step::full : Step::more, used};
     }
 };
+```
+
+**四个停位整数编成一组，组头用一个字节记下四个长度**
+
+每个停位整数各自带有结束位，解码时按字节向前推进。四个无符号整数编成一组时，先写入一个组头字节。组头中每 2 位给出其中一个整数占用的字节数，取值范围是 1 到 4。组头之后按顺序写入这四个整数的小端字节。一组共占用 5 到 17 字节。解码时先读组头，从组头中取出四个长度，再按长度读取各个整数。四个整数作为一组解码，耗时大约是分别解码四个停位整数的三分之一。位宽在编译期已知的定长整数，也可以四个一组写入比特流。位宽为偶数时，比特流保持字节对齐；位宽为奇数时，比特流保持半字节对齐。
+
+```cpp
+#include <cstdint>
+#include <cstring>
+
+size_t group4_need(uint8_t tag) {
+    size_t n = 1;
+    for (int i = 0; i < 4; ++i) n += static_cast<size_t>(((tag >> (2 * i)) & 3u) + 1u);
+    return n;
+}
+
+size_t decode_group4(const uint8_t* p, size_t left, uint32_t out[4]) {
+    if (left < 1) return 0;
+    uint8_t tag = p[0];
+    size_t need = group4_need(tag);
+    if (left < need) return 0;
+    const uint8_t* q = p + 1;
+    for (int i = 0; i < 4; ++i) {
+        unsigned len = ((tag >> (2 * i)) & 3u) + 1u;
+        uint32_t v = 0;
+        if (len == 4) {
+            std::memcpy(&v, q, 4);
+        } else {
+            for (unsigned b = 0; b < len; ++b)
+                v |= uint32_t(q[b]) << (8u * b);
+        }
+        out[i] = v;
+        q += len;
+    }
+    return need;
+}
+
+size_t encode_group4(const uint32_t in[4], uint8_t* dst, size_t cap) {
+    uint8_t tag = 0;
+    unsigned len[4];
+    size_t need = 1;
+    for (int i = 0; i < 4; ++i) {
+        uint32_t v = in[i];
+        unsigned n = 1;
+        if (v > 0xffu) n = 2;
+        if (v > 0xffffu) n = 3;
+        if (v > 0xffffffu) n = 4;
+        len[i] = n;
+        tag = static_cast<uint8_t>(tag | ((n - 1u) << (2 * i)));
+        need += n;
+    }
+    if (cap < need) return 0;
+    dst[0] = tag;
+    uint8_t* q = dst + 1;
+    for (int i = 0; i < 4; ++i) {
+        uint32_t v = in[i];
+        for (unsigned b = 0; b < len[i]; ++b) {
+            *q++ = static_cast<uint8_t>(v & 0xffu);
+            v >>= 8;
+        }
+    }
+    return need;
+}
+```
+
+**只在需要序列化时使用带标签的消息，热路径计算用定长结构**
+
+带字段编号和长度前缀的消息，适合写入磁盘和跨进程传输。对 1000 个点先填入这类消息，再累加纵坐标，改用结构体数组完成相同的累加后，耗时大约降到原来的二十分之一。数据从不序列化时，用普通结构体保存。消息中再嵌套一层子消息，会增加内存分配、函数调用、缓存未命中和传输字节数；可以直接放在外层的字段，写在外层消息中。
+
+字段编号 1 到 15 的标签占 1 字节，字段编号 16 到 2047 的标签占 2 字节。出现次数多的字段使用较小的字段编号，并为以后增加字段预留若干较小编号。较小的非负整数用变长整数编码，占用字节更少。经常为负数的值，用 zigzag 编码后再写成有符号变长整数。哈希值一类较大的整数，使用固定 32 位或 64 位编码，编码和解码的计算量更小。重复出现的数值字段采用打包写入：先写整段数据的长度，再连续写入各个数值，解析时不必为每个元素再读取一次标签。元素宽度固定时，解析开始就可以算出最终长度。
+
+二进制数据和体积较大的字段使用字节串；文本使用可能需要校验字符编码的字符串类型。解析时可以让较大的字段直接指向输入缓冲，输入缓冲必须在解析结果使用完毕之前保持有效。大量长期存活的消息对象，占用的内存常常约为传输字节数的 5 倍，这时可以只保存序列化后的字节。只需要读取大消息中的少数几个字段时，定义只包含这些字段的消息类型并用于解析，其余字段按未知字段跳过。消息中的映射字段，改成重复出现的键值对消息。引用一个协议定义文件后，链接器会把该文件中的全部消息加入程序，因此单个文件保持较短。
+
+```cpp
+#include <cstdint>
+
+uint32_t tag_bytes(uint32_t field) {
+    return field <= 15u ? 1u : 2u;
+}
+
+uint32_t zigzag32(int32_t v) {
+    return (static_cast<uint32_t>(v) << 1) ^ static_cast<uint32_t>(v >> 31);
+}
+
+struct PxQty {
+    int64_t px;
+    int32_t qty;
+};
+
+int64_t sum_qty(const PxQty* a, int n) {
+    int64_t s = 0;
+    for (int i = 0; i < n; ++i) s += a[i].qty;
+    return s;
+}
 ```
 
 
